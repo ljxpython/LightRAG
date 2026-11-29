@@ -53,6 +53,7 @@ export interface DiagnosisChatMessage {
   tools?: ToolTraceStep[]
   plan?: OptimizationPlanData
   error?: string
+  budget_exhausted?: boolean
   created_at?: string
 }
 
@@ -291,7 +292,7 @@ export async function streamDiagnosisChat(
   params: {
     session_id?: string
     context: DiagnosisTargetContext
-    messages: Array<{ role: 'user' | 'assistant'; content: string }>
+    messages: Array<{ role: 'user' | 'assistant'; content: string; tools?: Array<{ name: string; ok?: boolean }> }>
     question: string
   },
   handlers: DiagnosisStreamHandlers,

@@ -464,9 +464,18 @@ class DiagnosisToolbox:
             cv = _avg_metric(c_cases, mk)
             metrics_diff[mk] = {"baseline": bv, "comparison": cv, "delta": round(cv - bv, 4)}
 
+        def _mode_overall(run_dict: Dict[str, Any], target_m: str, case_list: List[Dict[str, Any]]) -> Any:
+            for mb in (run_dict.get("metrics_summary") or {}).get("mode_breakdown", []):
+                if mb.get("mode") == target_m and mb.get("overall_score") is not None:
+                    return mb.get("overall_score")
+            vals = [float(x.get("overall_score")) for x in case_list if isinstance(x.get("overall_score"), (int, float))]
+            if vals:
+                return round(sum(vals) / len(vals), 4)
+            return run_dict.get("overall_score")
+
         payload = {
-            "baseline": {"task_id": b_run["task_id"], "mode": b_mode, "overall_score": b_run.get("overall_score"), "cases": len(b_cases)},
-            "comparison": {"task_id": c_run["task_id"], "mode": c_mode, "overall_score": c_run.get("overall_score"), "cases": len(c_cases)},
+            "baseline": {"task_id": b_run["task_id"], "mode": b_mode, "overall_score": _mode_overall(b_run, b_mode, b_cases), "cases": len(b_cases)},
+            "comparison": {"task_id": c_run["task_id"], "mode": c_mode, "overall_score": _mode_overall(c_run, c_mode, c_cases), "cases": len(c_cases)},
             "win_tie_loss": {"comparison_won": win, "baseline_won": loss, "tie": tie, "regressed_count": len(regressed), "improved_count": len(improved)},
             "avg_context_jaccard": round(sum(jaccards) / len(jaccards), 3) if jaccards else None,
             "metrics_diff": metrics_diff,

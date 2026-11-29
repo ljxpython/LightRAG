@@ -459,7 +459,11 @@ export default function EvaluationDiagnosisDrawer({
     setShowHistory(false)
     const historyForApi = messages
       .filter((m) => m.content.trim().length > 0)
-      .map((m) => ({ role: m.role, content: m.content }))
+      .map((m) => ({
+        role: m.role,
+        content: m.content,
+        tools: m.tools?.map((t) => ({ name: t.name, ok: t.ok }))
+      }))
 
     const userMsg: DiagnosisChatMessage = {
       id: `u-${Date.now()}`,
@@ -534,6 +538,13 @@ export default function EvaluationDiagnosisDrawer({
             setMessages((prev) =>
               prev.map((m) => (m.id === assistantId ? { ...m, error: errMsg } : m))
             )
+          },
+          onDone: (meta) => {
+            if (meta?.budget_exhausted) {
+              setMessages((prev) =>
+                prev.map((m) => (m.id === assistantId ? { ...m, budget_exhausted: true } : m))
+              )
+            }
           }
         },
         ctrl.signal
@@ -790,7 +801,7 @@ export default function EvaluationDiagnosisDrawer({
             </div>
           )}
 
-          {messages.map((msg) => (
+          {messages.map((msg, msgIdx) => (
             <div
               key={msg.id}
               className={cn('flex flex-col gap-1.5', msg.role === 'user' ? 'items-end' : 'items-start')}
@@ -892,6 +903,32 @@ export default function EvaluationDiagnosisDrawer({
                     onApplyParams={onApplyRecommendedParams}
                   />
                 )}
+
+                {msg.role === 'assistant' &&
+                  msg.budget_exhausted &&
+                  msgIdx === messages.length - 1 &&
+                  !streaming && (
+                    <div
+                      data-testid="diagnosis-continue-banner"
+                      className="mt-2.5 p-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 flex items-center justify-between gap-2 text-[11px]"
+                    >
+                      <span className="text-amber-800 dark:text-amber-300 font-medium">
+                        本轮已达工具步数上限，可带着已核实账本继续往下取证。
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          sendQuestion(
+                            '请基于上一轮已查明的核心事实账本，直接继续完成剩余未取证的核查（不要重复调用已执行过的工具），并给出最终总结或调优处方卡。'
+                          )
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-500 text-white font-semibold shrink-0 cursor-pointer"
+                      >
+                        <Play className="size-3" />
+                        <span>继续深度取证</span>
+                      </button>
+                    </div>
+                  )}
               </div>
             </div>
           ))}

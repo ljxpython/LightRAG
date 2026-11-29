@@ -2496,6 +2496,7 @@ async def evaluation_diagnosis_chat_stream(req_payload: Dict[str, Any]):
         tools_trace: List[Dict[str, Any]] = []
         latest_plan: Optional[Dict[str, Any]] = None
         last_error: Optional[str] = None
+        budget_exhausted_flag = False
 
         try:
             async for ev_name, ev_data in stream_diagnosis_chat(parsed_req):
@@ -2517,6 +2518,8 @@ async def evaluation_diagnosis_chat_stream(req_payload: Dict[str, Any]):
                     latest_plan = ev_data.get("plan")
                 elif ev_name == "error":
                     last_error = str(ev_data.get("message") or "")
+                elif ev_name == "done":
+                    budget_exhausted_flag = bool(ev_data.get("budget_exhausted"))
 
                 yield format_sse_event(ev_name, ev_data)
         finally:
@@ -2540,6 +2543,8 @@ async def evaluation_diagnosis_chat_stream(req_payload: Dict[str, Any]):
                         assistant_msg["plan"] = latest_plan
                     if last_error:
                         assistant_msg["error"] = last_error
+                    if budget_exhausted_flag:
+                        assistant_msg["budget_exhausted"] = True
 
                     catalog_mgr.append_diagnosis_turn(
                         session_id=session_id,

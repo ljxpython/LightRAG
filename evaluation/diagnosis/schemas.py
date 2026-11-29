@@ -21,6 +21,7 @@ class DiagnosisTargetContext(BaseModel):
 class DiagnosisMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: str
+    tools: Optional[List[Dict[str, Any]]] = None
 
 
 class DiagnosisChatRequest(BaseModel):

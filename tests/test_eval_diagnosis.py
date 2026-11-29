@@ -472,3 +472,128 @@ def test_diagnosis_session_persistence_and_rest_endpoints(tmp_path: Path):
         assert client.get("/ops/evaluation/diagnosis/sessions/diag_abc123").status_code == 404
     finally:
         cm_mod.catalog_mgr = orig_mgr
+
+
+async def test_agent_filters_intermediate_english_cot_and_recovers_from_length_truncation(
+    sample_toolbox: DiagnosisToolbox,
+):
+    from evaluation.diagnosis.agent import stream_diagnosis_chat
+    from evaluation.diagnosis.schemas import DiagnosisChatRequest, DiagnosisTargetContext
+
+    class _FakeChoiceWithReason:
+        def __init__(self, delta, finish_reason=None):
+            self.delta = delta
+            self.finish_reason = finish_reason
+
+    class _FakeChunkWithReason:
+        def __init__(self, delta, finish_reason=None):
+            self.choices = [_FakeChoiceWithReason(delta, finish_reason)]
+
+    def _script_with_cot_and_length(call_idx: int, kwargs: Dict[str, Any]):
+        if call_idx == 1:
+            return [
+                _FakeChunkWithReason(
+                    _FakeDelta(
+                        content="Let me check the failures first.",
+                        tool_calls=[
+                            _FakeTCDelta(
+                                index=0, tc_id="c1", name="analyze_run_failures", arguments='{"task_id": "run_1"}'
+                            )
+                        ],
+                    ),
+                    finish_reason="tool_calls",
+                )
+            ]
+        if call_idx == 2:
+            return [
+                _FakeChunkWithReason(
+                    _FakeDelta(content="Now I have a clear picture. Let me verify hybrid score could"),
+                    finish_reason="length",
+                )
+            ]
+        assert "tools" not in kwargs
+        return [
+            _FakeChunkWithReason(
+                _FakeDelta(content="## ① 定性与证据锚点\n已核实 `run_1` 失败根因为 `contextual_precision` 偏低。"),
+                finish_reason="stop",
+            )
+        ]
+
+    req = DiagnosisChatRequest(
+        context=DiagnosisTargetContext(task_id="run_1", mode="mix"),
+        question="诊断本场问题",
+    )
+    events = []
+    async for ev, data in stream_diagnosis_chat(
+        req, toolbox=sample_toolbox, client=_FakeOpenAIClient(_script_with_cot_and_length)
+    ):
+        events.append((ev, data))
+
+    full_text = "".join(d["content"] for e, d in events if e == "text_delta")
+    assert "Let me check" not in full_text
+    assert "Now I have a clear picture" not in full_text
+    assert "定性与证据锚点" in full_text
+    assert events[-1] == ("done", {"tool_calls_used": 1, "budget_exhausted": False})
+
+
+async def test_compactor_preserves_evidence_ledger_and_recovers_from_context_overflow(
+    sample_toolbox: DiagnosisToolbox,
+):
+    from evaluation.diagnosis.agent import stream_diagnosis_chat
+    from evaluation.diagnosis.compactor import ContextCompactor, EvidenceLedger
+    from evaluation.diagnosis.schemas import DiagnosisChatRequest, DiagnosisTargetContext
+
+    # 1. Verify EvidenceLedger deterministically captures exact numbers & Tier-1 folds bulky chunks
+    ledger = EvidenceLedger("task_id=run_1 | mode=mix")
+    ev = sample_toolbox.tool_inspect_case_evidence("run_1", 1, mode="mix")
+    ledger.record_tool_result("inspect_case_evidence", {"task_id": "run_1", "test_number": 1}, ev)
+    pinned = ledger.render_pinned_block()
+    assert "0.675" in pinned
+    assert "contextual_precision" in pinned
+
+    compactor = ContextCompactor(soft_chars=200, hard_chars=1200)
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "t1", "function": {"name": "read_diagnosis_skill"}}]},
+        {"role": "tool", "tool_call_id": "t1", "content": json.dumps({"topic": "rerank-and-precision-hardening", "content": "X" * 3000})},
+        {"role": "user", "content": "recent1"},
+        {"role": "assistant", "content": "recent2"},
+    ]
+    folded, notice = await compactor.compact_if_needed(msgs, ledger)
+    assert notice is not None
+    assert len(json.dumps(folded)) < 1500
+
+    # 2. Verify 400 context_length_exceeded triggers emergency compaction & auto-retry instead of crashing
+    def _overflow_then_recover(call_idx: int, _kwargs: Dict[str, Any]):
+        if call_idx == 1:
+            raise RuntimeError("Error code: 400 - maximum context length exceeded (context_length_exceeded)")
+        if call_idx == 2:
+            # Repeat same tool call twice in one turn to also verify deduplication
+            return [
+                _FakeChunk(_FakeDelta(tool_calls=[
+                    _FakeTCDelta(index=0, tc_id="d1", name="read_run_overview", arguments='{"task_id": "run_1"}'),
+                    _FakeTCDelta(index=1, tc_id="d2", name="read_run_overview", arguments='{"task_id": "run_1"}'),
+                ]))
+            ]
+        return [_FakeChunk(_FakeDelta(content="## ① 定性与证据锚点\n已自愈压缩并完成诊断。"))]
+
+    req = DiagnosisChatRequest(
+        context=DiagnosisTargetContext(task_id="run_1", mode="mix"),
+        messages=[
+            {"role": "user", "content": "历史长对话" + ("A" * 2000)},
+            {"role": "assistant", "content": "历史回复" + ("B" * 2000)},
+        ],
+        question="继续分析",
+    )
+    events = []
+    async for ev_name, data in stream_diagnosis_chat(
+        req, toolbox=sample_toolbox, client=_FakeOpenAIClient(_overflow_then_recover)
+    ):
+        events.append((ev_name, data))
+
+    txt = "".join(d["content"] for e, d in events if e == "text_delta")
+    assert "已自愈压缩并完成诊断" in txt
+    assert not any(e == "error" for e, _ in events)
+    # Deduplicated identical call in same turn => only 1 real tool_call emitted
+    real_tcs = [d["name"] for e, d in events if e == "tool_call" and d["name"] != "context_compaction"]
+    assert real_tcs == ["read_run_overview"]
