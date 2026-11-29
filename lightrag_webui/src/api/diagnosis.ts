@@ -1,5 +1,5 @@
 /**
- * Client & utilities for LightRAG Evaluation Diagnosis Agent (SSE streaming).
+ * Client & utilities for LightRAG Evaluation Diagnosis Agent (SSE streaming + Session History).
  */
 
 export interface DiagnosisTargetContext {
@@ -53,9 +53,31 @@ export interface DiagnosisChatMessage {
   tools?: ToolTraceStep[]
   plan?: OptimizationPlanData
   error?: string
+  created_at?: string
+}
+
+export interface DiagnosisSessionSummary {
+  session_id: string
+  task_id: string
+  mode: string
+  test_number?: number | null
+  baseline_task_id: string
+  baseline_mode: string
+  project_id: string
+  dataset_name: string
+  title: string
+  message_count: number
+  last_preview: string
+  created_at: string
+  updated_at: string
+}
+
+export interface DiagnosisSessionDetail extends DiagnosisSessionSummary {
+  messages: DiagnosisChatMessage[]
 }
 
 export interface DiagnosisStreamHandlers {
+  onSession?: (sessionId: string) => void
   onToolCall?: (payload: { name: string; arguments: Record<string, unknown> }) => void
   onToolResult?: (payload: { name: string; ok: boolean; preview: string }) => void
   onTextDelta?: (content: string) => void
@@ -73,6 +95,15 @@ function asStr(v: unknown, fallback = ''): string {
 function asStrArray(v: unknown): string[] {
   if (!Array.isArray(v)) return []
   return v.map((x) => asStr(x).trim()).filter(Boolean)
+}
+
+function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const token = typeof localStorage !== 'undefined' ? localStorage.getItem('LIGHTRAG-API-TOKEN') : null
+  const headers: Record<string, string> = { ...extra }
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`
+  }
+  return headers
 }
 
 /**
@@ -217,8 +248,48 @@ export function parseSseFrames(
   return remainder
 }
 
+export async function listDiagnosisSessions(
+  taskId?: string,
+  limit = 30
+): Promise<DiagnosisSessionSummary[]> {
+  const params = new URLSearchParams()
+  if (taskId) params.set('task_id', taskId)
+  params.set('limit', String(limit))
+  const res = await fetch(`/ops/evaluation/diagnosis/sessions?${params.toString()}`, {
+    headers: authHeaders()
+  })
+  if (!res.ok) return []
+  const data = await res.json().catch(() => ({}))
+  return Array.isArray(data.sessions) ? data.sessions : []
+}
+
+export async function getDiagnosisSession(sessionId: string): Promise<DiagnosisSessionDetail | null> {
+  const res = await fetch(`/ops/evaluation/diagnosis/sessions/${encodeURIComponent(sessionId)}`, {
+    headers: authHeaders()
+  })
+  if (!res.ok) return null
+  const raw = await res.json().catch(() => null)
+  if (!raw || !Array.isArray(raw.messages)) return null
+  return {
+    ...raw,
+    messages: raw.messages.map((m: DiagnosisChatMessage) => ({
+      ...m,
+      plan: m.plan ? normalizeOptimizationPlan(m.plan) : undefined
+    }))
+  }
+}
+
+export async function deleteDiagnosisSession(sessionId: string): Promise<boolean> {
+  const res = await fetch(`/ops/evaluation/diagnosis/sessions/${encodeURIComponent(sessionId)}`, {
+    method: 'DELETE',
+    headers: authHeaders()
+  })
+  return res.ok
+}
+
 export async function streamDiagnosisChat(
   params: {
+    session_id?: string
     context: DiagnosisTargetContext
     messages: Array<{ role: 'user' | 'assistant'; content: string }>
     question: string
@@ -226,18 +297,12 @@ export async function streamDiagnosisChat(
   handlers: DiagnosisStreamHandlers,
   signal?: AbortSignal
 ): Promise<void> {
-  const token = typeof localStorage !== 'undefined' ? localStorage.getItem('LIGHTRAG-API-TOKEN') : null
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    Accept: 'text/event-stream'
-  }
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`
-  }
-
   const res = await fetch('/ops/evaluation/diagnosis/chat', {
     method: 'POST',
-    headers,
+    headers: authHeaders({
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream'
+    }),
     body: JSON.stringify(params),
     signal
   })
@@ -258,7 +323,9 @@ export async function streamDiagnosisChat(
   const dispatchFrame = (eventName: string, dataStr: string) => {
     try {
       const data = JSON.parse(dataStr)
-      if (eventName === 'tool_call') {
+      if (eventName === 'session' && data.session_id) {
+        handlers.onSession?.(asStr(data.session_id))
+      } else if (eventName === 'tool_call') {
         handlers.onToolCall?.(data)
       } else if (eventName === 'tool_result') {
         handlers.onToolResult?.(data)

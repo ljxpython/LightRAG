@@ -1,25 +1,34 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import {
   AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
+  History,
   Loader2,
+  MessageSquarePlus,
   Play,
-  RotateCcw,
   Send,
   Sparkles,
   Stethoscope,
+  Trash2,
   Wrench,
   X
 } from 'lucide-react'
 import {
   copyTextWithFallback,
+  deleteDiagnosisSession,
   DiagnosisChatMessage,
   DiagnosisRecommendedParams,
+  DiagnosisSessionSummary,
   DiagnosisTargetContext,
   formatOptimizationPlanMarkdown,
+  getDiagnosisSession,
+  listDiagnosisSessions,
   OptimizationPlanData,
   streamDiagnosisChat
 } from '@/api/diagnosis'
@@ -40,6 +49,124 @@ const ROOT_CAUSE_LABELS: Record<string, string> = {
   eval_artifact_issue: '考题 / 标准答案瑕疵',
   ingestion_data_gap: '入库切片 / 图谱缺失',
   retrieval_or_generation_gap: '检索重排 / 生成调优缺口'
+}
+
+function formatRelativeTime(isoStr: string): string {
+  if (!isoStr) return ''
+  try {
+    const d = new Date(isoStr)
+    const pad = (n: number) => String(n).padStart(2, '0')
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+  } catch {
+    return isoStr.slice(0, 16)
+  }
+}
+
+function CodeBlock({ children, className }: { children?: ReactNode; className?: string }) {
+  const [copied, setCopied] = useState(false)
+  const raw = String(children ?? '').replace(/\n$/, '')
+  const isBlock = Boolean(className?.includes('language-')) || raw.includes('\n')
+
+  if (!isBlock) {
+    return (
+      <code className="px-1.5 py-0.5 mx-0.5 rounded bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 font-mono text-[11px] border border-indigo-500/20 break-all">
+        {children}
+      </code>
+    )
+  }
+
+  return (
+    <div className="my-2 rounded-lg overflow-hidden border border-slate-700/70 bg-slate-950 text-slate-100 shadow-xs">
+      <div className="flex items-center justify-between px-3 py-1 bg-slate-900/90 border-b border-slate-800 text-[10px] font-mono text-slate-400">
+        <span>{className?.replace('language-', '') || 'code'}</span>
+        <button
+          type="button"
+          onClick={async () => {
+            if (await copyTextWithFallback(raw)) {
+              setCopied(true)
+              window.setTimeout(() => setCopied(false), 1800)
+            }
+          }}
+          className="inline-flex items-center gap-1 hover:text-slate-100 cursor-pointer"
+        >
+          {copied ? <Check className="size-3 text-emerald-400" /> : <Copy className="size-3" />}
+          <span>{copied ? '已复制' : '复制'}</span>
+        </button>
+      </div>
+      <pre className="p-3 overflow-x-auto text-[11px] leading-relaxed font-mono">
+        <code>{raw}</code>
+      </pre>
+    </div>
+  )
+}
+
+export function DiagnosisMarkdownContent({ content }: { content: string }) {
+  return (
+    <div
+      data-testid="diagnosis-markdown-body"
+      className="prose prose-xs dark:prose-invert max-w-none break-words text-xs leading-relaxed text-foreground prose-headings:text-foreground prose-p:my-1.5 prose-ul:my-1.5 prose-ol:my-1.5 prose-li:my-0.5 prose-strong:text-indigo-700 dark:prose-strong:text-indigo-300"
+    >
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        skipHtml
+        components={{
+          h1: ({ children }) => (
+            <h1 className="text-sm font-bold text-slate-900 dark:text-slate-100 border-b border-border/70 pb-1 mt-3 mb-2">
+              {children}
+            </h1>
+          ),
+          h2: ({ children }) => (
+            <h2 className="text-[13px] font-bold text-slate-900 dark:text-slate-100 border-l-[3px] border-indigo-500 pl-2 mt-3 mb-1.5">
+              {children}
+            </h2>
+          ),
+          h3: ({ children }) => (
+            <h3 className="text-xs font-bold text-indigo-700 dark:text-indigo-300 mt-2.5 mb-1">
+              {children}
+            </h3>
+          ),
+          h4: ({ children }) => (
+            <h4 className="text-xs font-semibold text-foreground mt-2 mb-1">{children}</h4>
+          ),
+          table: ({ children }) => (
+            <div className="my-2 max-w-full overflow-x-auto rounded-lg border border-border/80 bg-background/90">
+              <table className="w-full border-collapse text-[11px]">{children}</table>
+            </div>
+          ),
+          thead: ({ children }) => (
+            <thead className="bg-indigo-500/10 text-slate-800 dark:text-slate-200">{children}</thead>
+          ),
+          th: ({ children }) => (
+            <th className="px-2.5 py-1.5 text-left font-semibold border-b border-border/80 whitespace-nowrap">
+              {children}
+            </th>
+          ),
+          td: ({ children }) => (
+            <td className="px-2.5 py-1.5 border-b border-border/50 align-top">{children}</td>
+          ),
+          blockquote: ({ children }) => (
+            <blockquote className="my-2 border-l-3 border-indigo-400 bg-indigo-500/5 px-3 py-1.5 rounded-r-md text-slate-700 dark:text-slate-300">
+              {children}
+            </blockquote>
+          ),
+          code: ({ children, className }) => <CodeBlock className={className}>{children}</CodeBlock>,
+          pre: ({ children }) => <>{children}</>,
+          a: ({ children, ...props }) => (
+            <a
+              {...props}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-indigo-600 dark:text-indigo-400 underline hover:opacity-80"
+            >
+              {children}
+            </a>
+          )
+        }}
+      >
+        {content}
+      </ReactMarkdown>
+    </div>
+  )
 }
 
 export function DiagnosisOptimizationCard({
@@ -211,6 +338,12 @@ export default function EvaluationDiagnosisDrawer({
   onApplyRecommendedParams
 }: EvaluationDiagnosisDrawerProps) {
   const [messages, setMessages] = useState<DiagnosisChatMessage[]>([])
+  const [sessionId, setSessionId] = useState<string | undefined>(undefined)
+  const [sessions, setSessions] = useState<DiagnosisSessionSummary[]>([])
+  const [showHistory, setShowHistory] = useState(false)
+  const [historyScope, setHistoryScope] = useState<'current' | 'all'>('current')
+  const [loadingHistory, setLoadingHistory] = useState(false)
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null)
   const [input, setInput] = useState('')
   const [streaming, setStreaming] = useState(false)
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({})
@@ -222,14 +355,32 @@ export default function EvaluationDiagnosisDrawer({
     return `${context.task_id}:${context.mode || ''}:${context.test_number ?? ''}:${context.baseline_task_id || ''}:${context.baseline_mode || ''}`
   }, [context])
 
+  const refreshSessions = useCallback(
+    async (scope: 'current' | 'all' = historyScope) => {
+      if (!context) return
+      setLoadingHistory(true)
+      try {
+        const list = await listDiagnosisSessions(scope === 'current' ? context.task_id : undefined, 30)
+        setSessions(list)
+      } finally {
+        setLoadingHistory(false)
+      }
+    },
+    [context, historyScope]
+  )
+
   useEffect(() => {
     if (!isOpen) {
       abortRef.current?.abort()
+    } else if (context) {
+      refreshSessions(historyScope)
     }
-  }, [isOpen])
+  }, [isOpen, context, historyScope, refreshSessions])
 
   useEffect(() => {
     setMessages([])
+    setSessionId(undefined)
+    setShowHistory(false)
     setInput('')
   }, [contextKey])
 
@@ -240,6 +391,39 @@ export default function EvaluationDiagnosisDrawer({
   }, [messages, streaming])
 
   if (!isOpen || !context) return null
+
+  const handleLoadSession = async (targetSid: string) => {
+    if (streaming) return
+    setLoadingHistory(true)
+    try {
+      const detail = await getDiagnosisSession(targetSid)
+      if (detail) {
+        setSessionId(detail.session_id)
+        setMessages(detail.messages || [])
+        setShowHistory(false)
+      }
+    } finally {
+      setLoadingHistory(false)
+    }
+  }
+
+  const handleDeleteSession = async (targetSid: string) => {
+    const ok = await deleteDiagnosisSession(targetSid)
+    if (ok) {
+      setSessions((prev) => prev.filter((s) => s.session_id !== targetSid))
+      if (sessionId === targetSid) {
+        setSessionId(undefined)
+        setMessages([])
+      }
+    }
+  }
+
+  const handleStartNewSession = () => {
+    abortRef.current?.abort()
+    setSessionId(undefined)
+    setMessages([])
+    setShowHistory(false)
+  }
 
   const quickPrompts = [
     {
@@ -272,6 +456,7 @@ export default function EvaluationDiagnosisDrawer({
     const q = rawQuestion.trim()
     if (!q || streaming) return
 
+    setShowHistory(false)
     const historyForApi = messages
       .filter((m) => m.content.trim().length > 0)
       .map((m) => ({ role: m.role, content: m.content }))
@@ -299,11 +484,15 @@ export default function EvaluationDiagnosisDrawer({
     try {
       await streamDiagnosisChat(
         {
+          session_id: sessionId,
           context,
           messages: historyForApi,
           question: q
         },
         {
+          onSession: (sid) => {
+            setSessionId(sid)
+          },
           onToolCall: (payload) => {
             setMessages((prev) =>
               prev.map((m) =>
@@ -349,6 +538,7 @@ export default function EvaluationDiagnosisDrawer({
         },
         ctrl.signal
       )
+      await refreshSessions(historyScope)
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
         const msg = err instanceof Error ? err.message : String(err)
@@ -361,6 +551,8 @@ export default function EvaluationDiagnosisDrawer({
       abortRef.current = null
     }
   }
+
+  const latestMatchingSession = sessions[0]
 
   return (
     <div
@@ -400,17 +592,35 @@ export default function EvaluationDiagnosisDrawer({
               )}
             </div>
           </div>
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
+              data-testid="diagnosis-history-toggle"
               onClick={() => {
-                abortRef.current?.abort()
-                setMessages([])
+                const next = !showHistory
+                setShowHistory(next)
+                if (next) refreshSessions(historyScope)
               }}
-              className="p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted cursor-pointer"
-              title="清空当前对话"
+              className={cn(
+                'inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer',
+                showHistory
+                  ? 'bg-indigo-600 text-white border-indigo-600'
+                  : 'bg-background border-border/80 text-foreground hover:bg-muted'
+              )}
+              title="查看与恢复历史诊断对话"
             >
-              <RotateCcw className="size-4" />
+              <History className="size-3.5" />
+              <span>历史 ({sessions.length})</span>
+            </button>
+            <button
+              type="button"
+              data-testid="diagnosis-new-session"
+              onClick={handleStartNewSession}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border border-border/80 bg-background text-foreground hover:bg-muted cursor-pointer"
+              title="开启新对话"
+            >
+              <MessageSquarePlus className="size-3.5" />
+              <span>新对话</span>
             </button>
             <button
               type="button"
@@ -422,6 +632,110 @@ export default function EvaluationDiagnosisDrawer({
             </button>
           </div>
         </div>
+
+        {/* 历史会话列表面板 */}
+        {showHistory && (
+          <div
+            data-testid="diagnosis-history-panel"
+            className="border-b border-border/70 bg-muted/20 px-5 py-3 space-y-2.5 max-h-72 overflow-y-auto shrink-0"
+          >
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <div className="font-semibold text-foreground flex items-center gap-1.5">
+                <History className="size-3.5 text-indigo-500" />
+                <span>诊断历史记录</span>
+              </div>
+              <div className="flex items-center gap-1 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setHistoryScope('current')}
+                  className={cn(
+                    'px-2 py-0.5 rounded cursor-pointer border',
+                    historyScope === 'current'
+                      ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30 font-semibold'
+                      : 'border-transparent text-muted-foreground hover:bg-muted'
+                  )}
+                >
+                  当前 Run
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHistoryScope('all')}
+                  className={cn(
+                    'px-2 py-0.5 rounded cursor-pointer border',
+                    historyScope === 'all'
+                      ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30 font-semibold'
+                      : 'border-transparent text-muted-foreground hover:bg-muted'
+                  )}
+                >
+                  全部历史
+                </button>
+              </div>
+            </div>
+
+            {loadingHistory ? (
+              <div className="py-4 flex items-center justify-center gap-1.5 text-xs text-muted-foreground">
+                <Loader2 className="size-3.5 animate-spin text-indigo-500" />
+                <span>加载历史会话中...</span>
+              </div>
+            ) : sessions.length === 0 ? (
+              <div className="py-3 text-center text-[11px] text-muted-foreground">
+                暂无已保存的诊断历史记录，发起一轮诊断后会自动保存。
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {sessions.map((s) => {
+                  const isActive = s.session_id === sessionId
+                  return (
+                    <div
+                      key={s.session_id}
+                      className={cn(
+                        'p-2.5 rounded-lg border flex items-start justify-between gap-2 text-xs transition-colors',
+                        isActive
+                          ? 'border-indigo-500 bg-indigo-500/10'
+                          : 'border-border/70 bg-background/90 hover:bg-muted/50'
+                      )}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleLoadSession(s.session_id)}
+                        className="flex-1 text-left min-w-0 space-y-1 cursor-pointer"
+                      >
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-semibold text-foreground truncate max-w-[260px]">
+                            {s.title}
+                          </span>
+                          <span className="px-1.5 py-0.2 rounded bg-muted text-[10px] font-mono text-muted-foreground">
+                            #{s.task_id.slice(-8)} {s.mode || ''}
+                          </span>
+                          {s.test_number !== null && s.test_number !== undefined && (
+                            <span className="px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-mono">
+                              用例 #{s.test_number}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 text-[10px] text-muted-foreground">
+                          <span className="inline-flex items-center gap-1">
+                            <Clock className="size-2.5" />
+                            {formatRelativeTime(s.updated_at)}
+                          </span>
+                          <span>• {Math.ceil(s.message_count / 2)} 轮对话</span>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteSession(s.session_id)}
+                        className="p-1 rounded text-muted-foreground hover:text-rose-600 hover:bg-rose-500/10 cursor-pointer shrink-0"
+                        title="删除此历史会话"
+                      >
+                        <Trash2 className="size-3.5" />
+                      </button>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* 快捷诊断脚手架 */}
         <div className="px-5 py-2.5 border-b border-border/50 bg-muted/10 flex flex-wrap gap-1.5 shrink-0">
@@ -441,12 +755,38 @@ export default function EvaluationDiagnosisDrawer({
         {/* 消息流水区 */}
         <div ref={scrollRef} className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
           {messages.length === 0 && (
-            <div className="rounded-xl border border-dashed border-border p-5 text-center space-y-2 text-xs text-muted-foreground">
-              <Stethoscope className="size-7 mx-auto text-indigo-500/80" />
-              <p className="font-semibold text-foreground">已自动挂载当前评测上下文，点击上方快捷指令或直接提问即可开始白盒诊断</p>
-              <p className="text-[11px]">
-                专家支持按需读取 6 篇 RAG 调优指南、清洗去重切片、核查入库图谱拓扑，并输出可一键回填重跑的参数处方卡。
-              </p>
+            <div className="space-y-3">
+              {latestMatchingSession && (
+                <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/5 p-3.5 flex items-center justify-between gap-3 text-xs">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="font-semibold text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5">
+                      <History className="size-3.5" />
+                      <span>发现上次诊断记录：{latestMatchingSession.title}</span>
+                    </div>
+                    <div className="text-[11px] text-muted-foreground">
+                      共 {Math.ceil(latestMatchingSession.message_count / 2)} 轮 • 更新于{' '}
+                      {formatRelativeTime(latestMatchingSession.updated_at)}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleLoadSession(latestMatchingSession.session_id)}
+                    className="px-3 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-semibold shrink-0 cursor-pointer"
+                  >
+                    恢复上次对话
+                  </button>
+                </div>
+              )}
+
+              <div className="rounded-xl border border-dashed border-border p-5 text-center space-y-2 text-xs text-muted-foreground">
+                <Stethoscope className="size-7 mx-auto text-indigo-500/80" />
+                <p className="font-semibold text-foreground">
+                  已自动挂载当前评测上下文，点击上方快捷指令或直接提问即可开始白盒诊断
+                </p>
+                <p className="text-[11px]">
+                  所有诊断会话自动持久化保存，支持随时回溯历史与多轮追问；回答已启用 Markdown 表格与代码高亮渲染。
+                </p>
+              </div>
             </div>
           )}
 
@@ -457,23 +797,23 @@ export default function EvaluationDiagnosisDrawer({
             >
               <div
                 className={cn(
-                  'max-w-[92%] rounded-xl px-3.5 py-2.5 text-xs leading-relaxed',
+                  'max-w-[95%] rounded-xl px-4 py-3 text-xs leading-relaxed',
                   msg.role === 'user'
-                    ? 'bg-indigo-600 text-white'
-                    : 'bg-muted/40 border border-border/70 text-foreground w-full'
+                    ? 'bg-indigo-600 text-white whitespace-pre-wrap break-words shadow-xs'
+                    : 'bg-muted/35 border border-border/75 text-foreground w-full shadow-2xs'
                 )}
               >
                 {msg.tools && msg.tools.length > 0 && (
-                  <div className="mb-2 space-y-1">
+                  <div className="mb-2.5 space-y-1">
                     {msg.tools.map((t, idx) => {
                       const tKey = `${msg.id}-${idx}`
                       const isExp = Boolean(expandedTools[tKey])
                       return (
-                        <div key={tKey} className="rounded border border-border/60 bg-background/80 text-[10px] font-mono">
+                        <div key={tKey} className="rounded border border-border/60 bg-background/85 text-[10px] font-mono">
                           <button
                             type="button"
                             onClick={() => setExpandedTools((prev) => ({ ...prev, [tKey]: !prev[tKey] }))}
-                            className="w-full px-2 py-1 flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-muted/40"
+                            className="w-full px-2.5 py-1 flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-muted/40"
                           >
                             <span className="flex items-center gap-1.5">
                               {t.ok === undefined ? (
@@ -486,7 +826,7 @@ export default function EvaluationDiagnosisDrawer({
                             {isExp ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
                           </button>
                           {isExp && (
-                            <div className="px-2 py-1.5 border-t border-border/50 text-muted-foreground whitespace-pre-wrap break-all">
+                            <div className="px-2.5 py-1.5 border-t border-border/50 text-muted-foreground whitespace-pre-wrap break-all">
                               {t.arguments ? `args: ${JSON.stringify(t.arguments)}\n` : ''}
                               {t.preview ? `result: ${t.preview}` : '执行中...'}
                             </div>
@@ -497,10 +837,39 @@ export default function EvaluationDiagnosisDrawer({
                   </div>
                 )}
 
-                {msg.content ? (
-                  <div className="whitespace-pre-wrap break-words">{msg.content}</div>
+                {msg.role === 'user' ? (
+                  <div>{msg.content}</div>
+                ) : msg.content ? (
+                  <div className="space-y-2">
+                    <DiagnosisMarkdownContent content={msg.content} />
+                    {!streaming && (
+                      <div className="flex justify-end pt-1 border-t border-border/40">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (await copyTextWithFallback(msg.content)) {
+                              setCopiedMsgId(msg.id)
+                              window.setTimeout(() => setCopiedMsgId(null), 1800)
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 text-[10px] text-muted-foreground hover:text-foreground cursor-pointer"
+                        >
+                          {copiedMsgId === msg.id ? (
+                            <>
+                              <Check className="size-3 text-emerald-500" />
+                              <span className="text-emerald-600 dark:text-emerald-400">已复制 Markdown</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="size-3" />
+                              <span>复制 Markdown</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 ) : (
-                  msg.role === 'assistant' &&
                   !msg.error && (
                     <div className="flex items-center gap-1.5 text-muted-foreground">
                       <Loader2 className="size-3.5 animate-spin text-indigo-500" />

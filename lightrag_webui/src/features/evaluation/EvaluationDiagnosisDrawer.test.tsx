@@ -7,7 +7,10 @@ import {
   normalizeOptimizationPlan,
   parseSseFrames
 } from '@/api/diagnosis'
-import EvaluationDiagnosisDrawer, { DiagnosisOptimizationCard } from './EvaluationDiagnosisDrawer'
+import EvaluationDiagnosisDrawer, {
+  DiagnosisMarkdownContent,
+  DiagnosisOptimizationCard
+} from './EvaluationDiagnosisDrawer'
 
 afterEach(() => {
   cleanup()
@@ -38,21 +41,43 @@ describe('EvaluationDiagnosisDrawer & diagnosis utilities', () => {
     expect(md).toContain('"enable_rerank": true')
   })
 
-  test('parses SSE multi-chunk frames cleanly', () => {
+  test('parses SSE session, tool_call, and text_delta frames cleanly', () => {
     const events: Array<{ ev: string; data: string }> = []
-    let buf = 'event: tool_call\ndata: {"name":"analyze_run_failures"}\n\nevent: text_'
+    let buf = 'event: session\ndata: {"session_id":"diag_123"}\n\nevent: text_'
     buf = parseSseFrames(buf, (ev, data) => events.push({ ev, data }))
     buf += 'delta\ndata: {"content":"诊断完成"}\n\n'
     buf = parseSseFrames(buf, (ev, data) => events.push({ ev, data }))
 
     expect(buf).toBe('')
     expect(events).toEqual([
-      { ev: 'tool_call', data: '{"name":"analyze_run_failures"}' },
+      { ev: 'session', data: '{"session_id":"diag_123"}' },
       { ev: 'text_delta', data: '{"content":"诊断完成"}' }
     ])
   })
 
-  test('renders drawer context badges and triggers apply-params callback on optimization card', () => {
+  test('renders Markdown headings, tables, and code blocks cleanly', () => {
+    const md = [
+      '## ① 定性与证据锚点',
+      '命中 `[Chunk #1]` 存在噪声：',
+      '',
+      '| 指标 | 得分 | 状态 |',
+      '|---|---|---|',
+      '| precision | 0.387 | FAIL |',
+      '',
+      '```json',
+      '{"enable_rerank": true}',
+      '```'
+    ].join('\n')
+
+    const { container, getByTestId } = render(<DiagnosisMarkdownContent content={md} />)
+    const body = getByTestId('diagnosis-markdown-body')
+    expect(body.querySelector('h2')?.textContent).toContain('① 定性与证据锚点')
+    expect(body.querySelector('table')).toBeTruthy()
+    expect(body.querySelectorAll('td').length).toBe(3)
+    expect(container.textContent).toContain('enable_rerank')
+  })
+
+  test('renders drawer history controls, context badges, and apply-params callback', () => {
     let appliedMode: string | undefined
     let appliedTopK: number | undefined
 
@@ -70,6 +95,8 @@ describe('EvaluationDiagnosisDrawer & diagnosis utilities', () => {
       />
     )
     expect(getByTestId('eval-diagnosis-drawer')).toBeTruthy()
+    expect(getByTestId('diagnosis-history-toggle')).toBeTruthy()
+    expect(getByTestId('diagnosis-new-session')).toBeTruthy()
     expect(getByText(/用例 #3/)).toBeTruthy()
     expect(getByText(/对比基线 #00001111/)).toBeTruthy()
 

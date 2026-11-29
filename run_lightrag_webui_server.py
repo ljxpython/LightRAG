@@ -2447,9 +2447,38 @@ async def list_eval_diagnosis_skills():
     return {"skills": list_diagnosis_skills()}
 
 
+@ops_router.get("/evaluation/diagnosis/sessions")
+async def list_eval_diagnosis_sessions(task_id: Optional[str] = None, limit: int = 30):
+    """Lists persisted evaluation diagnosis conversation sessions."""
+    from catalog_manager import catalog_mgr
+    return {"sessions": catalog_mgr.list_diagnosis_sessions(task_id=task_id, limit=limit)}
+
+
+@ops_router.get("/evaluation/diagnosis/sessions/{session_id}")
+async def get_eval_diagnosis_session(session_id: str):
+    """Retrieves full message history (including tools and optimization plans) for a diagnosis session."""
+    from catalog_manager import catalog_mgr
+    sess = catalog_mgr.get_diagnosis_session(session_id)
+    if not sess:
+        raise HTTPException(status_code=404, detail=f"Diagnosis session {session_id} not found")
+    return sess
+
+
+@ops_router.delete("/evaluation/diagnosis/sessions/{session_id}")
+async def delete_eval_diagnosis_session(session_id: str):
+    """Deletes a persisted diagnosis session."""
+    from catalog_manager import catalog_mgr
+    deleted = catalog_mgr.delete_diagnosis_session(session_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Diagnosis session {session_id} not found")
+    return {"status": "deleted", "session_id": session_id}
+
+
 @ops_router.post("/evaluation/diagnosis/chat")
 async def evaluation_diagnosis_chat_stream(req_payload: Dict[str, Any]):
-    """Streams multi-turn RAG evaluation diagnosis & optimization advice via SSE."""
+    """Streams multi-turn RAG evaluation diagnosis & optimization advice via SSE and persists session history."""
+    import uuid
+    from catalog_manager import catalog_mgr
     from evaluation.diagnosis.agent import format_sse_event, stream_diagnosis_chat
     from evaluation.diagnosis.schemas import DiagnosisChatRequest
 
@@ -2458,9 +2487,68 @@ async def evaluation_diagnosis_chat_stream(req_payload: Dict[str, Any]):
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"Invalid diagnosis request: {exc}")
 
+    session_id = (parsed_req.session_id or "").strip() or f"diag_{uuid.uuid4().hex[:12]}"
+
     async def _event_gen():
-        async for ev_name, ev_data in stream_diagnosis_chat(parsed_req):
-            yield format_sse_event(ev_name, ev_data)
+        yield format_sse_event("session", {"session_id": session_id})
+
+        assistant_parts: List[str] = []
+        tools_trace: List[Dict[str, Any]] = []
+        latest_plan: Optional[Dict[str, Any]] = None
+        last_error: Optional[str] = None
+
+        try:
+            async for ev_name, ev_data in stream_diagnosis_chat(parsed_req):
+                if ev_name == "tool_call":
+                    tools_trace.append({
+                        "name": ev_data.get("name"),
+                        "arguments": ev_data.get("arguments"),
+                    })
+                elif ev_name == "tool_result":
+                    t_name = ev_data.get("name")
+                    for idx in range(len(tools_trace) - 1, -1, -1):
+                        if tools_trace[idx].get("name") == t_name and "ok" not in tools_trace[idx]:
+                            tools_trace[idx]["ok"] = ev_data.get("ok")
+                            tools_trace[idx]["preview"] = ev_data.get("preview")
+                            break
+                elif ev_name == "text_delta":
+                    assistant_parts.append(str(ev_data.get("content") or ""))
+                elif ev_name == "optimization_plan":
+                    latest_plan = ev_data.get("plan")
+                elif ev_name == "error":
+                    last_error = str(ev_data.get("message") or "")
+
+                yield format_sse_event(ev_name, ev_data)
+        finally:
+            assistant_text = "".join(assistant_parts)
+            if assistant_text or tools_trace or latest_plan or last_error:
+                try:
+                    user_msg = {
+                        "id": f"u-{uuid.uuid4().hex[:8]}",
+                        "role": "user",
+                        "content": parsed_req.question,
+                        "created_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                    assistant_msg: Dict[str, Any] = {
+                        "id": f"a-{uuid.uuid4().hex[:8]}",
+                        "role": "assistant",
+                        "content": assistant_text,
+                        "tools": tools_trace,
+                        "created_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                    if latest_plan is not None:
+                        assistant_msg["plan"] = latest_plan
+                    if last_error:
+                        assistant_msg["error"] = last_error
+
+                    catalog_mgr.append_diagnosis_turn(
+                        session_id=session_id,
+                        context=parsed_req.context.model_dump(),
+                        user_message=user_msg,
+                        assistant_message=assistant_msg,
+                    )
+                except Exception as save_ex:
+                    logger.warning(f"Failed to persist diagnosis session {session_id}: {save_ex}")
 
     return StreamingResponse(
         _event_gen(),

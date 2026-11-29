@@ -411,3 +411,64 @@ def test_api_diagnosis_routes_mounted_and_skills_endpoint():
 
     bad_resp = client.post("/ops/evaluation/diagnosis/chat", json={"bad": "payload"})
     assert bad_resp.status_code == 422
+
+
+def test_diagnosis_session_persistence_and_rest_endpoints(tmp_path: Path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from catalog_manager import CatalogManager
+    import run_lightrag_webui_server as srv
+
+    temp_cat = CatalogManager(db_path=tmp_path / "diag_test.sqlite")
+    res1 = temp_cat.append_diagnosis_turn(
+        session_id="diag_abc123",
+        context={"task_id": "run_x", "mode": "mix", "test_number": 2, "project_id": "proj_1", "dataset_name": "bench.json"},
+        user_message={"id": "u1", "role": "user", "content": "第1轮问题：为什么召回低？"},
+        assistant_message={
+            "id": "a1",
+            "role": "assistant",
+            "content": "### 诊断结论\n| 指标 | 分数 |\n|---|---|\n| recall | 0.4 |",
+            "tools": [{"name": "analyze_run_failures", "ok": True}],
+        },
+    )
+    assert res1["message_count"] == 2
+
+    res2 = temp_cat.append_diagnosis_turn(
+        session_id="diag_abc123",
+        context={"task_id": "run_x", "mode": "mix"},
+        user_message={"id": "u2", "role": "user", "content": "第2轮追问：给个处方卡"},
+        assistant_message={"id": "a2", "role": "assistant", "content": "已生成处方", "plan": {"title": "调优处方"}},
+    )
+    assert res2["message_count"] == 4
+
+    sess_list = temp_cat.list_diagnosis_sessions(task_id="run_x")
+    assert len(sess_list) == 1
+    assert sess_list[0]["message_count"] == 4
+    assert "第1轮问题" in sess_list[0]["title"]
+
+    full = temp_cat.get_diagnosis_session("diag_abc123")
+    assert full is not None and len(full["messages"]) == 4
+    assert full["messages"][3]["plan"]["title"] == "调优处方"
+
+    # Verify REST routes mounted on ops_router using patched catalog_mgr
+    import catalog_manager as cm_mod
+    orig_mgr = cm_mod.catalog_mgr
+    cm_mod.catalog_mgr = temp_cat
+    try:
+        test_app = FastAPI()
+        test_app.include_router(srv.ops_router)
+        client = TestClient(test_app)
+
+        r_list = client.get("/ops/evaluation/diagnosis/sessions?task_id=run_x")
+        assert r_list.status_code == 200
+        assert len(r_list.json()["sessions"]) == 1
+
+        r_get = client.get("/ops/evaluation/diagnosis/sessions/diag_abc123")
+        assert r_get.status_code == 200
+        assert len(r_get.json()["messages"]) == 4
+
+        r_del = client.delete("/ops/evaluation/diagnosis/sessions/diag_abc123")
+        assert r_del.status_code == 200
+        assert client.get("/ops/evaluation/diagnosis/sessions/diag_abc123").status_code == 404
+    finally:
+        cm_mod.catalog_mgr = orig_mgr

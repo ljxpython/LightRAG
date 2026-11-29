@@ -96,6 +96,26 @@ class CatalogManager:
                         conn.execute(f"ALTER TABLE eval_runs ADD COLUMN {col} {col_type};")
                     except Exception:
                         pass
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS eval_diagnosis_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    mode TEXT DEFAULT '',
+                    test_number INTEGER,
+                    baseline_task_id TEXT DEFAULT '',
+                    baseline_mode TEXT DEFAULT '',
+                    project_id TEXT DEFAULT '',
+                    dataset_name TEXT DEFAULT '',
+                    title TEXT NOT NULL,
+                    messages_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+            """)
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_diag_sessions_task
+                ON eval_diagnosis_sessions(task_id, updated_at DESC);
+            """)
             conn.commit()
 
     def upsert_project(
@@ -402,6 +422,157 @@ class CatalogManager:
                 conn.commit()
         except Exception as e:
             logger.error(f"Catalog sync from filesystem encountered error: {e}", exc_info=True)
+
+
+
+    # ------------------------------------------------------------------
+    # Evaluation Diagnosis Session History
+    # ------------------------------------------------------------------
+    def get_diagnosis_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+        with self._get_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT session_id, task_id, mode, test_number, baseline_task_id, baseline_mode,
+                       project_id, dataset_name, title, messages_json, created_at, updated_at
+                FROM eval_diagnosis_sessions
+                WHERE session_id = ?;
+                """,
+                (session_id,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "session_id": row[0],
+                "task_id": row[1],
+                "mode": row[2] or "",
+                "test_number": row[3],
+                "baseline_task_id": row[4] or "",
+                "baseline_mode": row[5] or "",
+                "project_id": row[6] or "",
+                "dataset_name": row[7] or "",
+                "title": row[8],
+                "messages": json.loads(row[9] or "[]"),
+                "created_at": row[10],
+                "updated_at": row[11],
+            }
+
+    def append_diagnosis_turn(
+        self,
+        session_id: str,
+        context: Dict[str, Any],
+        user_message: Dict[str, Any],
+        assistant_message: Dict[str, Any],
+        title: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        now = datetime.now(timezone.utc).isoformat()
+        existing = self.get_diagnosis_session(session_id)
+        if existing:
+            msgs = list(existing.get("messages") or [])
+            msgs.extend([user_message, assistant_message])
+            final_title = existing.get("title") or title or "AI 诊断会话"
+            created_at = existing.get("created_at") or now
+        else:
+            msgs = [user_message, assistant_message]
+            raw_q = str(user_message.get("content") or "").strip().splitlines()[0] if user_message.get("content") else "AI 诊断会话"
+            final_title = (title or raw_q)[:60] or "AI 诊断会话"
+            created_at = now
+
+        with self._get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO eval_diagnosis_sessions (
+                    session_id, task_id, mode, test_number, baseline_task_id, baseline_mode,
+                    project_id, dataset_name, title, messages_json, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    title = excluded.title,
+                    messages_json = excluded.messages_json,
+                    updated_at = excluded.updated_at;
+                """,
+                (
+                    session_id,
+                    str(context.get("task_id") or ""),
+                    str(context.get("mode") or ""),
+                    context.get("test_number"),
+                    str(context.get("baseline_task_id") or ""),
+                    str(context.get("baseline_mode") or ""),
+                    str(context.get("project_id") or ""),
+                    str(context.get("dataset_name") or ""),
+                    final_title,
+                    json.dumps(msgs, ensure_ascii=False),
+                    created_at,
+                    now,
+                ),
+            )
+            conn.commit()
+        return {
+            "session_id": session_id,
+            "title": final_title,
+            "message_count": len(msgs),
+            "updated_at": now,
+        }
+
+    def list_diagnosis_sessions(
+        self, task_id: Optional[str] = None, limit: int = 30
+    ) -> List[Dict[str, Any]]:
+        safe_limit = max(1, min(int(limit or 30), 100))
+        with self._get_conn() as conn:
+            if task_id:
+                rows = conn.execute(
+                    """
+                    SELECT session_id, task_id, mode, test_number, baseline_task_id, baseline_mode,
+                           project_id, dataset_name, title, messages_json, created_at, updated_at
+                    FROM eval_diagnosis_sessions
+                    WHERE task_id = ?
+                    ORDER BY updated_at DESC
+                    LIMIT ?;
+                    """,
+                    (task_id, safe_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT session_id, task_id, mode, test_number, baseline_task_id, baseline_mode,
+                           project_id, dataset_name, title, messages_json, created_at, updated_at
+                    FROM eval_diagnosis_sessions
+                    ORDER BY updated_at DESC
+                    LIMIT ?;
+                    """,
+                    (safe_limit,),
+                ).fetchall()
+
+        items: List[Dict[str, Any]] = []
+        for r in rows:
+            msgs = json.loads(r[9] or "[]")
+            last_preview = ""
+            if msgs:
+                last_preview = str(msgs[-1].get("content") or "")[:120]
+            items.append({
+                "session_id": r[0],
+                "task_id": r[1],
+                "mode": r[2] or "",
+                "test_number": r[3],
+                "baseline_task_id": r[4] or "",
+                "baseline_mode": r[5] or "",
+                "project_id": r[6] or "",
+                "dataset_name": r[7] or "",
+                "title": r[8],
+                "message_count": len(msgs),
+                "last_preview": last_preview,
+                "created_at": r[10],
+                "updated_at": r[11],
+            })
+        return items
+
+    def delete_diagnosis_session(self, session_id: str) -> bool:
+        with self._get_conn() as conn:
+            cursor = conn.execute(
+                "DELETE FROM eval_diagnosis_sessions WHERE session_id = ?;",
+                (session_id,),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
 
 
 catalog_mgr = CatalogManager()

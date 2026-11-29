@@ -24,6 +24,7 @@ class DiagnosisMessage(BaseModel):
 
 
 class DiagnosisChatRequest(BaseModel):
+    session_id: Optional[str] = Field(default=None, description="Optional diagnosis session ID for history persistence")
     context: DiagnosisTargetContext
     messages: List[DiagnosisMessage] = Field(default_factory=list)
     question: str = Field(..., min_length=1, max_length=6000)
