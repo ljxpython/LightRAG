@@ -31,8 +31,12 @@ import {
   Trash2Icon,
   ZapIcon,
   ScaleIcon,
-  CheckIcon
+  CheckIcon,
+  StethoscopeIcon,
+  MicroscopeIcon
 } from 'lucide-react'
+import EvaluationDiagnosisDrawer from './EvaluationDiagnosisDrawer'
+import { DiagnosisRecommendedParams, DiagnosisTargetContext } from '@/api/diagnosis'
 import { EvaluationComparisonModal, CompareTargetItem } from './EvaluationComparisonModal'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
@@ -154,6 +158,7 @@ interface EvaluationTaskCenterProps {
   workspaceList?: Array<{ project_id: string; name?: string }>
   onSwitchToTestsets?: () => void
   onTriggerNewBattle?: () => void
+  onApplyRecommendedParams?: (params: DiagnosisRecommendedParams, datasetName?: string) => void
 }
 
 export default function EvaluationTaskCenter({
@@ -161,7 +166,8 @@ export default function EvaluationTaskCenter({
   currentProjectName,
   workspaceList,
   onSwitchToTestsets,
-  onTriggerNewBattle
+  onTriggerNewBattle,
+  onApplyRecommendedParams
 }: EvaluationTaskCenterProps) {
   const [runs, setRuns] = useState<EvalRunItem[]>([])
   const [loading, setLoading] = useState(false)
@@ -192,6 +198,7 @@ export default function EvaluationTaskCenter({
   // 多维对比工坊状态 (Matrix & Multi-Mode Comparison)
   const [compareModalOpen, setCompareModalOpen] = useState(false)
   const [compareTargets, setCompareTargets] = useState<CompareTargetItem[]>([])
+  const [diagnosisContext, setDiagnosisContext] = useState<DiagnosisTargetContext | null>(null)
 
   const isTargetSelected = (taskId: string, mode?: string) => {
     return compareTargets.some(t => t.task_id === taskId && (!mode || t.mode === mode))
@@ -851,6 +858,24 @@ export default function EvaluationTaskCenter({
                 <span>{rerunningTaskId === r.task_id ? '重跑中' : '重跑'}</span>
               </Button>
 
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  setDiagnosisContext({
+                    task_id: r.task_id,
+                    mode: activeTaskMode[r.task_id] || r.modes?.[0],
+                    project_id: r.project_id,
+                    dataset_name: r.dataset_name
+                  })
+                }}
+                className="h-8 px-2.5 text-xs rounded-md border border-indigo-500/30 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300 font-medium flex items-center gap-1 transition-colors cursor-pointer"
+                title="呼出 AI 诊断专家，聚类分析本场失分原因并生成调优处方"
+              >
+                <StethoscopeIcon className="size-3.5" />
+                <span>AI 诊断</span>
+              </button>
+
               <Button
                 variant="ghost"
                 size="sm"
@@ -1244,7 +1269,19 @@ export default function EvaluationTaskCenter({
 
                   <div className="space-y-2 max-h-[460px] overflow-y-auto pr-1">
                     {filteredCases.map((c) => (
-                      <TestCaseCard key={c.test_number} c={c} />
+                      <TestCaseCard
+                        key={c.test_number}
+                        c={c}
+                        onDiagnose={() =>
+                          setDiagnosisContext({
+                            task_id: r.task_id,
+                            mode: c.mode || activeTaskMode[r.task_id] || taskDetail.modes?.[0],
+                            test_number: c.test_number,
+                            project_id: taskDetail.project_id || r.project_id,
+                            dataset_name: taskDetail.dataset_name || r.dataset_name
+                          })
+                        }
+                      />
                     ))}
                   </div>
                 </div>
@@ -2077,12 +2114,23 @@ export default function EvaluationTaskCenter({
         targets={compareTargets}
         availableRuns={runs}
         onTargetsChange={setCompareTargets}
+        onOpenDiagnosis={(ctx) => setDiagnosisContext(ctx)}
+      />
+
+      <EvaluationDiagnosisDrawer
+        isOpen={Boolean(diagnosisContext)}
+        context={diagnosisContext}
+        onClose={() => setDiagnosisContext(null)}
+        onApplyRecommendedParams={(params, ctx) => {
+          setDiagnosisContext(null)
+          onApplyRecommendedParams?.(params, ctx.dataset_name)
+        }}
       />
     </div>
   )
 }
 
-function TestCaseCard({ c }: { c: TestCaseResult }) {
+function TestCaseCard({ c, onDiagnose }: { c: TestCaseResult; onDiagnose?: () => void }) {
   const [showFullAnswer, setShowFullAnswer] = useState(false)
   const [showContexts, setShowContexts] = useState(false)
 
@@ -2135,6 +2183,17 @@ function TestCaseCard({ c }: { c: TestCaseResult }) {
               </div>
             )
           })()}
+          {onDiagnose && (
+            <button
+              type="button"
+              onClick={onDiagnose}
+              className="inline-flex items-center gap-1 font-mono text-[10px] bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 px-2 py-0.5 rounded transition-colors cursor-pointer"
+              title="呼出 AI 诊断专家深入分析该题切片排序、扣分原因与 Trace 瀑布流"
+            >
+              <MicroscopeIcon className="size-2.5" />
+              <span>诊断此题</span>
+            </button>
+          )}
           {c.trace_url && (
             <a
               href={c.trace_url}

@@ -33,6 +33,7 @@ import { cn } from '@/lib/utils'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { toast } from 'sonner'
 import EvaluationTaskCenter from './EvaluationTaskCenter'
+import { DiagnosisRecommendedParams } from '@/api/diagnosis'
 import Button from '@/components/ui/Button'
 
 // 动态惰性加载全景资产子大屏，避免膨胀首屏 bundle 体积
@@ -284,6 +285,9 @@ export default function EvaluationStudio() {
   const [matrixOpen, setMatrixOpen] = useState(false)
   const [selectedModes, setSelectedModes] = useState<string[]>(['mix', 'hybrid'])
   const [topK, setTopK] = useState<number>(60)
+  const [chunkTopK, setChunkTopK] = useState<number | null>(null)
+  const [enableRerank, setEnableRerank] = useState<boolean | null>(null)
+  const [userPrompt, setUserPrompt] = useState<string>('')
   const [matrixConcurrency, setMatrixConcurrency] = useState<number>(3)
   const [evalEngine, setEvalEngine] = useState<string>('deepeval')
   const [matrixTaskId, setMatrixTaskId] = useState<string | null>(null)
@@ -754,6 +758,9 @@ export default function EvaluationStudio() {
           dataset: selectedDatasetName,
           matrix_mode: selectedModes,
           top_k: Number(topK),
+          chunk_top_k: chunkTopK ?? undefined,
+          enable_rerank: enableRerank ?? undefined,
+          user_prompt: userPrompt.trim() || undefined,
           concurrency: matrixConcurrency,
           limit: matrixLimitMode === 'quick' ? 5 : null,
           eval_engine: evalEngine,
@@ -1115,6 +1122,31 @@ export default function EvaluationStudio() {
             workspaceList={workspaceList}
             onSwitchToTestsets={() => handleSubTabChange('cases')}
             onTriggerNewBattle={() => setMatrixOpen(true)}
+            onApplyRecommendedParams={async (params: DiagnosisRecommendedParams, dsName?: string) => {
+              if (params.mode) {
+                setSelectedModes([params.mode])
+              }
+              if (typeof params.top_k === 'number') {
+                setTopK(params.top_k)
+              }
+              if (typeof params.chunk_top_k === 'number') {
+                setChunkTopK(params.chunk_top_k)
+              }
+              if (typeof params.enable_rerank === 'boolean') {
+                setEnableRerank(params.enable_rerank)
+              }
+              if (typeof params.user_prompt === 'string') {
+                setUserPrompt(params.user_prompt)
+              }
+              if (dsName && dsName !== selectedDatasetName) {
+                setSelectedDatasetName(dsName)
+                await fetchDatasetDetail(dsName)
+                await fetchReadiness(dsName, currentProjectId)
+              }
+              handleSubTabChange('cases')
+              setMatrixOpen(true)
+              toast.success('已应用 AI 诊断推荐调优参数，确认后即可启动复测打擂！')
+            }}
           />
         </div>
       ) : activeSubTab === 'mlflow' ? (
@@ -2518,6 +2550,52 @@ export default function EvaluationStudio() {
                   onChange={(e) => setTopK(Number(e.target.value))}
                   className="w-full accent-indigo-500 cursor-pointer"
                 />
+              </div>
+
+              {/* 诊断调优高级参数（支持处方一键回填） */}
+              <div className="p-2.5 rounded-lg border border-border/60 bg-muted/20 space-y-2">
+                <div className="text-[11px] font-semibold text-foreground">
+                  高级调优参数（可选，支持 AI 诊断处方一键回填）
+                </div>
+                <div className="grid grid-cols-2 gap-2 text-xs">
+                  <div className="space-y-1">
+                    <label className="text-[10px] text-muted-foreground">Chunk Top-K</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      placeholder="默认 (20)"
+                      value={chunkTopK ?? ''}
+                      onChange={(e) => setChunkTopK(e.target.value ? Number(e.target.value) : null)}
+                      className="w-full h-7 px-2 rounded border border-border bg-background text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[10px] text-muted-foreground">Rerank 重排器</label>
+                    <select
+                      value={enableRerank === null ? 'default' : enableRerank ? 'true' : 'false'}
+                      onChange={(e) => {
+                        const v = e.target.value
+                        setEnableRerank(v === 'default' ? null : v === 'true')
+                      }}
+                      className="w-full h-7 px-2 rounded border border-border bg-background text-xs"
+                    >
+                      <option value="default">系统默认</option>
+                      <option value="true">开启 Rerank</option>
+                      <option value="false">关闭 Rerank</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[10px] text-muted-foreground">附加 Prompt 约束 (user_prompt)</label>
+                  <textarea
+                    rows={2}
+                    placeholder="可选：注入拒答、反事实抗干扰或结构化回答指令..."
+                    value={userPrompt}
+                    onChange={(e) => setUserPrompt(e.target.value)}
+                    className="w-full px-2 py-1 rounded border border-border bg-background text-[11px] resize-none"
+                  />
+                </div>
               </div>
 
               {/* 协程并发度配置 */}

@@ -13,8 +13,10 @@ import {
   ChevronRight,
   ExternalLink,
   Layers,
-  Filter
+  Filter,
+  Stethoscope
 } from 'lucide-react'
+import { DiagnosisTargetContext } from '@/api/diagnosis'
 
 export interface CompareTargetItem {
   task_id: string
@@ -117,6 +119,7 @@ interface Props {
   targets: CompareTargetItem[]
   availableRuns?: any[]
   onTargetsChange?: (newTargets: CompareTargetItem[]) => void
+  onOpenDiagnosis?: (ctx: DiagnosisTargetContext) => void
 }
 
 const METRIC_LABELS: Record<string, string> = {
@@ -132,7 +135,8 @@ export const EvaluationComparisonModal: React.FC<Props> = ({
   onClose,
   targets,
   availableRuns = [],
-  onTargetsChange
+  onTargetsChange,
+  onOpenDiagnosis
 }) => {
   const [activeTab, setActiveTab] = useState<'macro' | 'cases' | 'performance'>('macro')
   const [loading, setLoading] = useState(false)
@@ -375,6 +379,28 @@ export const EvaluationComparisonModal: React.FC<Props> = ({
           </div>
 
           <div className="flex items-center gap-2">
+            {onOpenDiagnosis && currentTargets.length >= 2 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const baseT = currentTargets[0]
+                  const compT = currentTargets[1]
+                  onClose()
+                  onOpenDiagnosis({
+                    task_id: compT.task_id,
+                    mode: compT.mode,
+                    baseline_task_id: baseT.task_id,
+                    baseline_mode: baseT.mode,
+                    dataset_name: data?.targets?.[0]?.dataset_name
+                  })
+                }}
+                className="px-3 py-1.5 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-500 rounded-lg shadow-xs flex items-center gap-1.5 transition-colors cursor-pointer"
+                title="带着基线与对比组上下文呼出 AI 诊断专家剖析 PK 退化原因"
+              >
+                <Stethoscope className="w-3.5 h-3.5" />
+                <span>AI 分析 PK 退化</span>
+              </button>
+            )}
             <button
               onClick={handleSwapTargets}
               className="px-3 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg shadow-xs flex items-center gap-1.5 transition-colors cursor-pointer"

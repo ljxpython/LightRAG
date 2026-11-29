@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
 from fastapi import APIRouter, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 from starlette.middleware.base import BaseHTTPMiddleware
 
@@ -370,6 +370,10 @@ class MatrixRunRequest(BaseModel):
     matrix_mode: Optional[List[str]] = None
     modes: Optional[List[str]] = None
     top_k: int = 40
+    chunk_top_k: Optional[int] = None
+    enable_rerank: Optional[bool] = None
+    user_prompt: Optional[str] = None
+    max_total_tokens: Optional[int] = None
     limit: Optional[int] = None
     concurrency: Optional[int] = None
     eval_engine: Optional[str] = "deepeval"
@@ -2218,6 +2222,16 @@ async def _run_matrix_evaluation_bg(task_id: str, req: MatrixRunRequest):
         "--matrix-top-k", str(req.top_k),
         "--concurrency", str(concurrency_val),
     ]
+    if req.chunk_top_k is not None and req.chunk_top_k > 0:
+        cmd.extend(["--chunk-top-k", str(req.chunk_top_k)])
+    if req.enable_rerank is True:
+        cmd.append("--enable-rerank")
+    elif req.enable_rerank is False:
+        cmd.append("--no-rerank")
+    if req.user_prompt and req.user_prompt.strip():
+        cmd.extend(["--user-prompt", req.user_prompt.strip()])
+    if req.max_total_tokens is not None and req.max_total_tokens > 0:
+        cmd.extend(["--max-total-tokens", str(req.max_total_tokens)])
     if req.limit and req.limit > 0:
         cmd.extend(["--limit", str(req.limit)])
     if req.mlflow:
@@ -2424,6 +2438,39 @@ async def run_matrix_evaluation_endpoint(req: MatrixRunRequest):
         logger.warning(f"Failed to record eval run in catalog: {ex}")
     asyncio.create_task(_run_matrix_evaluation_bg(tid, req))
     return {"status": "accepted", "task_id": tid, "message": "Matrix evaluation started in background."}
+
+
+@ops_router.get("/evaluation/diagnosis/skills")
+async def list_eval_diagnosis_skills():
+    """Lists available RAG evaluation diagnosis & tuning skill guides."""
+    from evaluation.diagnosis.skills_loader import list_diagnosis_skills
+    return {"skills": list_diagnosis_skills()}
+
+
+@ops_router.post("/evaluation/diagnosis/chat")
+async def evaluation_diagnosis_chat_stream(req_payload: Dict[str, Any]):
+    """Streams multi-turn RAG evaluation diagnosis & optimization advice via SSE."""
+    from evaluation.diagnosis.agent import format_sse_event, stream_diagnosis_chat
+    from evaluation.diagnosis.schemas import DiagnosisChatRequest
+
+    try:
+        parsed_req = DiagnosisChatRequest.model_validate(req_payload)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid diagnosis request: {exc}")
+
+    async def _event_gen():
+        async for ev_name, ev_data in stream_diagnosis_chat(parsed_req):
+            yield format_sse_event(ev_name, ev_data)
+
+    return StreamingResponse(
+        _event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 app.include_router(ops_router)
