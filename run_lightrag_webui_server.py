@@ -2126,6 +2126,7 @@ async def _run_dataset_generate_bg(task_id: str, req: DatasetGenerateRequest):
         )
         eval_task_mgr.register_process(task_id, proc)
         eval_task_mgr.update_task(task_id, progress=25)
+        actual_total_cases = num_cases
         while True:
             line = await proc.stdout.readline()
             if not line:
@@ -2133,6 +2134,9 @@ async def _run_dataset_generate_bg(task_id: str, req: DatasetGenerateRequest):
             text = line.decode("utf-8", errors="ignore").rstrip()
             if text:
                 eval_task_mgr.append_log(task_id, text)
+                tcm = re.search(r"\[TOTAL_CASES:\s*(\d+)\]", text)
+                if tcm:
+                    actual_total_cases = int(tcm.group(1))
                 pm = re.search(r"\[PROGRESS:\s*(\d+)%\]", text)
                 if pm:
                     eval_task_mgr.update_task(task_id, progress=int(pm.group(1)))
@@ -2162,7 +2166,7 @@ async def _run_dataset_generate_bg(task_id: str, req: DatasetGenerateRequest):
                 catalog_mgr.upsert_dataset(
                     name=out_path.name,
                     project_id=proj_id,
-                    cases_count=num_cases,
+                    cases_count=actual_total_cases,
                 )
             except Exception:
                 pass
