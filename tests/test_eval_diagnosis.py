@@ -597,3 +597,156 @@ async def test_compactor_preserves_evidence_ledger_and_recovers_from_context_ove
     # Deduplicated identical call in same turn => only 1 real tool_call emitted
     real_tcs = [d["name"] for e, d in events if e == "tool_call" and d["name"] != "context_compaction"]
     assert real_tcs == ["read_run_overview"]
+
+
+async def test_diagnosis_runner_survives_subscriber_cancel_and_resumes(tmp_path: Path):
+    import asyncio
+    from catalog_manager import CatalogManager
+    from evaluation.diagnosis.runner import DiagnosisRunManager
+    from evaluation.diagnosis.schemas import DiagnosisChatRequest, DiagnosisTargetContext
+
+    temp_cat = CatalogManager(db_path=tmp_path / "diag_runner.sqlite")
+    mgr = DiagnosisRunManager()
+    gate = asyncio.Event()
+
+    async def _slow_stream(req):
+        yield ("tool_call", {"name": "read_run_overview", "arguments": {"task_id": req.context.task_id}})
+        yield ("tool_result", {"name": "read_run_overview", "ok": True, "preview": "overview ok"})
+        await gate.wait()
+        yield ("text_delta", {"content": "## ① 定性与证据锚点\n断连后继续执行并持久化成功。"})
+        yield ("done", {"tool_calls_used": 1, "budget_exhausted": False})
+
+    req = DiagnosisChatRequest(
+        context=DiagnosisTargetContext(task_id="run_runner_1", mode="mix"),
+        question="为什么 mix 分数最低？",
+    )
+    run = mgr.start_run(req, catalog_mgr=temp_cat, stream_fn=_slow_stream)
+
+    # First subscriber disconnects right after first tool_call
+    sub1 = mgr.subscribe(run.session_id, offset=0)
+    seen1 = []
+    async for ev_name, ev_data in sub1:
+        seen1.append(ev_name)
+        if ev_name == "tool_call":
+            await sub1.aclose()
+            break
+    assert seen1 == ["session", "tool_call"]
+
+    await asyncio.sleep(0.05)
+    # List & detail must expose running state and live tools even while DB has nothing yet
+    assert temp_cat.get_diagnosis_session(run.session_id) is None
+    listed = mgr.merge_session_list([], task_id="run_runner_1")
+    assert len(listed) == 1 and listed[0]["active_status"] == "running"
+    detail = mgr.merge_session_detail(run.session_id, None)
+    assert detail is not None and detail["active_status"] == "running"
+    assert detail["messages"][1]["tools"][0]["name"] == "read_run_overview"
+
+    # Let background task finish and attach second subscriber
+    gate.set()
+    seen2 = [item async for item in mgr.subscribe(run.session_id, offset=0)]
+    texts = "".join(d["content"] for e, d in seen2 if e == "text_delta")
+    assert "断连后继续执行并持久化成功" in texts
+    assert seen2[-1][0] == "done"
+
+    persisted = temp_cat.get_diagnosis_session(run.session_id)
+    assert persisted is not None
+    assert len(persisted["messages"]) == 2
+    assert "断连后继续执行并持久化成功" in persisted["messages"][1]["content"]
+
+
+async def test_diagnosis_real_http_disconnect_and_stream_resume(tmp_path: Path):
+    import asyncio
+    import json as _json
+    import socket
+    import httpx
+    import uvicorn
+    from fastapi import FastAPI
+    import catalog_manager as cm_mod
+    import evaluation.diagnosis.runner as runner_mod
+    from catalog_manager import CatalogManager
+    import run_lightrag_webui_server as srv
+
+    temp_cat = CatalogManager(db_path=tmp_path / "diag_http_resume.sqlite")
+    gate = asyncio.Event()
+
+    async def _slow_stream(req):
+        yield ("tool_call", {"name": "analyze_run_failures", "arguments": {"task_id": req.context.task_id}})
+        yield ("tool_result", {"name": "analyze_run_failures", "ok": True, "preview": "3 failures"})
+        await gate.wait()
+        yield ("text_delta", {"content": "## 诊断结论\n真实 HTTP 断开后重连续流成功。"})
+        yield ("done", {"tool_calls_used": 1, "budget_exhausted": False})
+
+    orig_mgr = cm_mod.catalog_mgr
+    orig_runner = runner_mod.diagnosis_run_mgr
+    cm_mod.catalog_mgr = temp_cat
+    test_runner = runner_mod.DiagnosisRunManager()
+    orig_start_run = test_runner.start_run
+    test_runner.start_run = lambda req, catalog_mgr, stream_fn=_slow_stream: orig_start_run(
+        req, catalog_mgr=catalog_mgr, stream_fn=_slow_stream
+    )
+    runner_mod.diagnosis_run_mgr = test_runner
+
+    test_app = FastAPI()
+    test_app.include_router(srv.ops_router)
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    config = uvicorn.Config(test_app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    srv_task = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.02)
+
+    try:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=10.0) as client:
+            payload = {
+                "context": {"task_id": "run_http_1", "mode": "mix"},
+                "messages": [],
+                "question": "为什么 mix 分数最低？",
+            }
+            session_id = ""
+            async with client.stream("POST", "/ops/evaluation/diagnosis/chat", json=payload) as resp:
+                assert resp.status_code == 200
+                async for line in resp.aiter_lines():
+                    if "\"session_id\"" in line:
+                        session_id = _json.loads(line.split("data:", 1)[1].strip())["session_id"]
+                    if "analyze_run_failures" in line and "tool_result" not in line:
+                        # Hard-close TCP SSE stream mid-flight
+                        break
+
+            assert session_id.startswith("diag_")
+            await asyncio.sleep(0.08)
+
+            r_list = await client.get("/ops/evaluation/diagnosis/sessions?task_id=run_http_1")
+            assert r_list.status_code == 200
+            assert r_list.json()["sessions"][0]["active_status"] == "running"
+
+            r_detail = await client.get(f"/ops/evaluation/diagnosis/sessions/{session_id}")
+            assert r_detail.status_code == 200
+            assert r_detail.json()["active_status"] == "running"
+            assert r_detail.json()["messages"][1]["tools"][0]["name"] == "analyze_run_failures"
+
+            gate.set()
+            lines = []
+            async with client.stream("GET", f"/ops/evaluation/diagnosis/sessions/{session_id}/stream") as stream_resp:
+                assert stream_resp.status_code == 200
+                async for line in stream_resp.aiter_lines():
+                    if line:
+                        lines.append(line)
+
+            joined = "\n".join(lines)
+            assert "真实 HTTP 断开后重连续流成功" in joined
+            assert "event: done" in joined
+
+            await asyncio.sleep(0.05)
+            persisted = temp_cat.get_diagnosis_session(session_id)
+            assert persisted is not None
+            assert "真实 HTTP 断开后重连续流成功" in persisted["messages"][1]["content"]
+    finally:
+        server.should_exit = True
+        await srv_task
+        cm_mod.catalog_mgr = orig_mgr
+        runner_mod.diagnosis_run_mgr = orig_runner

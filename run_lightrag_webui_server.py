@@ -2971,116 +2971,9 @@ async def list_eval_diagnosis_skills():
     return {"skills": list_diagnosis_skills()}
 
 
-@ops_router.get("/evaluation/diagnosis/sessions")
-async def list_eval_diagnosis_sessions(task_id: Optional[str] = None, limit: int = 30):
-    """Lists persisted evaluation diagnosis conversation sessions."""
-    from catalog_manager import catalog_mgr
-    return {"sessions": catalog_mgr.list_diagnosis_sessions(task_id=task_id, limit=limit)}
-
-
-@ops_router.get("/evaluation/diagnosis/sessions/{session_id}")
-async def get_eval_diagnosis_session(session_id: str):
-    """Retrieves full message history (including tools and optimization plans) for a diagnosis session."""
-    from catalog_manager import catalog_mgr
-    sess = catalog_mgr.get_diagnosis_session(session_id)
-    if not sess:
-        raise HTTPException(status_code=404, detail=f"Diagnosis session {session_id} not found")
-    return sess
-
-
-@ops_router.delete("/evaluation/diagnosis/sessions/{session_id}")
-async def delete_eval_diagnosis_session(session_id: str):
-    """Deletes a persisted diagnosis session."""
-    from catalog_manager import catalog_mgr
-    deleted = catalog_mgr.delete_diagnosis_session(session_id)
-    if not deleted:
-        raise HTTPException(status_code=404, detail=f"Diagnosis session {session_id} not found")
-    return {"status": "deleted", "session_id": session_id}
-
-
-@ops_router.post("/evaluation/diagnosis/chat")
-async def evaluation_diagnosis_chat_stream(req_payload: Dict[str, Any]):
-    """Streams multi-turn RAG evaluation diagnosis & optimization advice via SSE and persists session history."""
-    import uuid
-    from catalog_manager import catalog_mgr
-    from evaluation.diagnosis.agent import format_sse_event, stream_diagnosis_chat
-    from evaluation.diagnosis.schemas import DiagnosisChatRequest
-
-    try:
-        parsed_req = DiagnosisChatRequest.model_validate(req_payload)
-    except Exception as exc:
-        raise HTTPException(status_code=422, detail=f"Invalid diagnosis request: {exc}")
-
-    session_id = (parsed_req.session_id or "").strip() or f"diag_{uuid.uuid4().hex[:12]}"
-
-    async def _event_gen():
-        yield format_sse_event("session", {"session_id": session_id})
-
-        assistant_parts: List[str] = []
-        tools_trace: List[Dict[str, Any]] = []
-        latest_plan: Optional[Dict[str, Any]] = None
-        last_error: Optional[str] = None
-        budget_exhausted_flag = False
-
-        try:
-            async for ev_name, ev_data in stream_diagnosis_chat(parsed_req):
-                if ev_name == "tool_call":
-                    tools_trace.append({
-                        "name": ev_data.get("name"),
-                        "arguments": ev_data.get("arguments"),
-                    })
-                elif ev_name == "tool_result":
-                    t_name = ev_data.get("name")
-                    for idx in range(len(tools_trace) - 1, -1, -1):
-                        if tools_trace[idx].get("name") == t_name and "ok" not in tools_trace[idx]:
-                            tools_trace[idx]["ok"] = ev_data.get("ok")
-                            tools_trace[idx]["preview"] = ev_data.get("preview")
-                            break
-                elif ev_name == "text_delta":
-                    assistant_parts.append(str(ev_data.get("content") or ""))
-                elif ev_name == "optimization_plan":
-                    latest_plan = ev_data.get("plan")
-                elif ev_name == "error":
-                    last_error = str(ev_data.get("message") or "")
-                elif ev_name == "done":
-                    budget_exhausted_flag = bool(ev_data.get("budget_exhausted"))
-
-                yield format_sse_event(ev_name, ev_data)
-        finally:
-            assistant_text = "".join(assistant_parts)
-            if assistant_text or tools_trace or latest_plan or last_error:
-                try:
-                    user_msg = {
-                        "id": f"u-{uuid.uuid4().hex[:8]}",
-                        "role": "user",
-                        "content": parsed_req.question,
-                        "created_at": datetime.now(timezone.utc).isoformat(),
-                    }
-                    assistant_msg: Dict[str, Any] = {
-                        "id": f"a-{uuid.uuid4().hex[:8]}",
-                        "role": "assistant",
-                        "content": assistant_text,
-                        "tools": tools_trace,
-                        "created_at": datetime.now(timezone.utc).isoformat(),
-                    }
-                    if latest_plan is not None:
-                        assistant_msg["plan"] = latest_plan
-                    if last_error:
-                        assistant_msg["error"] = last_error
-                    if budget_exhausted_flag:
-                        assistant_msg["budget_exhausted"] = True
-
-                    catalog_mgr.append_diagnosis_turn(
-                        session_id=session_id,
-                        context=parsed_req.context.model_dump(),
-                        user_message=user_msg,
-                        assistant_message=assistant_msg,
-                    )
-                except Exception as save_ex:
-                    logger.warning(f"Failed to persist diagnosis session {session_id}: {save_ex}")
-
+def _diagnosis_sse_response(event_gen):
     return StreamingResponse(
-        _event_gen(),
+        event_gen,
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -3088,6 +2981,108 @@ async def evaluation_diagnosis_chat_stream(req_payload: Dict[str, Any]):
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@ops_router.get("/evaluation/diagnosis/sessions")
+async def list_eval_diagnosis_sessions(task_id: Optional[str] = None, limit: int = 30):
+    """Lists persisted & active in-memory evaluation diagnosis conversation sessions."""
+    from catalog_manager import catalog_mgr
+    from evaluation.diagnosis.runner import diagnosis_run_mgr
+
+    db_sessions = catalog_mgr.list_diagnosis_sessions(task_id=task_id, limit=limit)
+    return {"sessions": diagnosis_run_mgr.merge_session_list(db_sessions, task_id=task_id)}
+
+
+@ops_router.get("/evaluation/diagnosis/sessions/{session_id}")
+async def get_eval_diagnosis_session(session_id: str):
+    """Retrieves full message history (including live in-progress state) for a diagnosis session."""
+    from catalog_manager import catalog_mgr
+    from evaluation.diagnosis.runner import diagnosis_run_mgr
+
+    db_sess = catalog_mgr.get_diagnosis_session(session_id)
+    sess = diagnosis_run_mgr.merge_session_detail(session_id, db_sess)
+    if not sess:
+        raise HTTPException(status_code=404, detail=f"Diagnosis session {session_id} not found")
+    return sess
+
+
+@ops_router.get("/evaluation/diagnosis/sessions/{session_id}/stream")
+async def stream_eval_diagnosis_session(session_id: str, offset: int = 0):
+    """Re-attaches an SSE subscriber to a running or recently finished diagnosis session."""
+    from catalog_manager import catalog_mgr
+    from evaluation.diagnosis.agent import format_sse_event
+    from evaluation.diagnosis.runner import diagnosis_run_mgr
+
+    if diagnosis_run_mgr.get_run(session_id) is not None:
+        async def _replay_gen():
+            async for ev_name, ev_data in diagnosis_run_mgr.subscribe(session_id, offset=offset):
+                yield format_sse_event(ev_name, ev_data)
+
+        return _diagnosis_sse_response(_replay_gen())
+
+    db_sess = catalog_mgr.get_diagnosis_session(session_id)
+    if not db_sess:
+        raise HTTPException(status_code=404, detail=f"Diagnosis session {session_id} not found")
+
+    async def _fallback_done_gen():
+        yield format_sse_event("session", {"session_id": session_id})
+        msgs = db_sess.get("messages") or []
+        last_assistant = next((m for m in reversed(msgs) if m.get("role") == "assistant"), None)
+        if last_assistant:
+            for t in last_assistant.get("tools") or []:
+                yield format_sse_event("tool_call", {"name": t.get("name"), "arguments": t.get("arguments") or {}})
+                if "ok" in t:
+                    yield format_sse_event(
+                        "tool_result",
+                        {"name": t.get("name"), "ok": bool(t.get("ok")), "preview": t.get("preview") or ""},
+                    )
+            if last_assistant.get("plan"):
+                yield format_sse_event("optimization_plan", {"plan": last_assistant["plan"]})
+            if last_assistant.get("content"):
+                yield format_sse_event("text_delta", {"content": last_assistant["content"]})
+            if last_assistant.get("error"):
+                yield format_sse_event("error", {"message": last_assistant["error"]})
+            yield format_sse_event("done", {"budget_exhausted": bool(last_assistant.get("budget_exhausted"))})
+        else:
+            yield format_sse_event("done", {"budget_exhausted": False})
+
+    return _diagnosis_sse_response(_fallback_done_gen())
+
+
+@ops_router.delete("/evaluation/diagnosis/sessions/{session_id}")
+async def delete_eval_diagnosis_session(session_id: str):
+    """Deletes a persisted diagnosis session and cancels any active background task."""
+    from catalog_manager import catalog_mgr
+    from evaluation.diagnosis.runner import diagnosis_run_mgr
+
+    had_run = diagnosis_run_mgr.get_run(session_id) is not None
+    await diagnosis_run_mgr.cancel_run(session_id)
+    deleted = catalog_mgr.delete_diagnosis_session(session_id)
+    if not deleted and not had_run:
+        raise HTTPException(status_code=404, detail=f"Diagnosis session {session_id} not found")
+    return {"status": "deleted", "session_id": session_id}
+
+
+@ops_router.post("/evaluation/diagnosis/chat")
+async def evaluation_diagnosis_chat_stream(req_payload: Dict[str, Any]):
+    """Starts a detached background RAG diagnosis run and streams events via SSE."""
+    from catalog_manager import catalog_mgr
+    from evaluation.diagnosis.agent import format_sse_event
+    from evaluation.diagnosis.runner import diagnosis_run_mgr
+    from evaluation.diagnosis.schemas import DiagnosisChatRequest
+
+    try:
+        parsed_req = DiagnosisChatRequest.model_validate(req_payload)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid diagnosis request: {exc}")
+
+    run = diagnosis_run_mgr.start_run(parsed_req, catalog_mgr=catalog_mgr)
+
+    async def _event_gen():
+        async for ev_name, ev_data in diagnosis_run_mgr.subscribe(run.session_id, offset=0):
+            yield format_sse_event(ev_name, ev_data)
+
+    return _diagnosis_sse_response(_event_gen())
 
 
 app.include_router(ops_router)

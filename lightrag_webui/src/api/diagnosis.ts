@@ -57,6 +57,8 @@ export interface DiagnosisChatMessage {
   created_at?: string
 }
 
+export type DiagnosisActiveStatus = 'running' | 'completed' | 'error'
+
 export interface DiagnosisSessionSummary {
   session_id: string
   task_id: string
@@ -71,6 +73,7 @@ export interface DiagnosisSessionSummary {
   last_preview: string
   created_at: string
   updated_at: string
+  active_status?: DiagnosisActiveStatus
 }
 
 export interface DiagnosisSessionDetail extends DiagnosisSessionSummary {
@@ -288,26 +291,10 @@ export async function deleteDiagnosisSession(sessionId: string): Promise<boolean
   return res.ok
 }
 
-export async function streamDiagnosisChat(
-  params: {
-    session_id?: string
-    context: DiagnosisTargetContext
-    messages: Array<{ role: 'user' | 'assistant'; content: string; tools?: Array<{ name: string; ok?: boolean }> }>
-    question: string
-  },
-  handlers: DiagnosisStreamHandlers,
-  signal?: AbortSignal
+async function consumeDiagnosisSse(
+  res: Response,
+  handlers: DiagnosisStreamHandlers
 ): Promise<void> {
-  const res = await fetch('/ops/evaluation/diagnosis/chat', {
-    method: 'POST',
-    headers: authHeaders({
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream'
-    }),
-    body: JSON.stringify(params),
-    signal
-  })
-
   if (!res.ok) {
     const errText = await res.text().catch(() => `HTTP ${res.status}`)
     throw new Error(errText || `诊断服务响应异常 (${res.status})`)
@@ -353,4 +340,45 @@ export async function streamDiagnosisChat(
   if (buffer.trim()) {
     parseSseFrames(buffer + '\n\n', dispatchFrame)
   }
+}
+
+export async function streamDiagnosisChat(
+  params: {
+    session_id?: string
+    context: DiagnosisTargetContext
+    messages: Array<{ role: 'user' | 'assistant'; content: string; tools?: Array<{ name: string; ok?: boolean }> }>
+    question: string
+  },
+  handlers: DiagnosisStreamHandlers,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await fetch('/ops/evaluation/diagnosis/chat', {
+    method: 'POST',
+    headers: authHeaders({
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream'
+    }),
+    body: JSON.stringify(params),
+    signal
+  })
+  await consumeDiagnosisSse(res, handlers)
+}
+
+export async function streamDiagnosisSession(
+  sessionId: string,
+  handlers: DiagnosisStreamHandlers,
+  signal?: AbortSignal,
+  offset = 0
+): Promise<void> {
+  const res = await fetch(
+    `/ops/evaluation/diagnosis/sessions/${encodeURIComponent(sessionId)}/stream?offset=${offset}`,
+    {
+      method: 'GET',
+      headers: authHeaders({
+        Accept: 'text/event-stream'
+      }),
+      signal
+    }
+  )
+  await consumeDiagnosisSse(res, handlers)
 }

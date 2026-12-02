@@ -1,6 +1,6 @@
 /// <reference types="bun" />
-import { afterEach, describe, expect, test } from 'bun:test'
-import { cleanup, fireEvent, render } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 
 import {
   formatOptimizationPlanMarkdown,
@@ -12,7 +12,36 @@ import EvaluationDiagnosisDrawer, {
   DiagnosisOptimizationCard
 } from './EvaluationDiagnosisDrawer'
 
+let fetchImpl: typeof fetch = (async () =>
+  new Response(JSON.stringify({ sessions: [] }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' }
+  })) as unknown as typeof fetch
+
+function stubFetch(fn: typeof fetch) {
+  fetchImpl = fn
+}
+
+let fetchSpy: ReturnType<typeof spyOn> | null = null
+let winFetchSpy: ReturnType<typeof spyOn> | null = null
+
+beforeEach(() => {
+  fetchImpl = (async () =>
+    new Response(JSON.stringify({ sessions: [] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' }
+    })) as unknown as typeof fetch
+  fetchSpy = spyOn(globalThis, 'fetch').mockImplementation((...args: Parameters<typeof fetch>) => fetchImpl(...args))
+  if (window.fetch !== globalThis.fetch) {
+    winFetchSpy = spyOn(window, 'fetch').mockImplementation((...args: Parameters<typeof fetch>) => fetchImpl(...args))
+  }
+})
+
 afterEach(() => {
+  fetchSpy?.mockRestore()
+  winFetchSpy?.mockRestore()
+  fetchSpy = null
+  winFetchSpy = null
   cleanup()
 })
 
@@ -120,5 +149,173 @@ describe('EvaluationDiagnosisDrawer & diagnosis utilities', () => {
     fireEvent.click(card.getByText('应用参数重跑打擂'))
     expect(appliedMode).toBe('hybrid')
     expect(appliedTopK).toBe(20)
+  })
+
+  test('auto-resumes active running session via /stream when drawer re-opens', async () => {
+    let streamCalled = false
+    let phase: 'running' | 'completed' = 'running'
+
+    stubFetch((async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/ops/evaluation/diagnosis/sessions?')) {
+        return new Response(
+          JSON.stringify({
+            sessions: [
+              {
+                session_id: 'diag_running_1',
+                task_id: 'matrix_resume_1',
+                mode: 'mix',
+                test_number: null,
+                baseline_task_id: '',
+                baseline_mode: '',
+                project_id: 'p1',
+                dataset_name: 'd1',
+                title: '为什么 mix 分数最低',
+                message_count: 2,
+                last_preview: '正在执行工具: read_run_overview',
+                created_at: '2026-12-02T05:00:00Z',
+                updated_at: '2026-12-02T05:00:10Z',
+                active_status: phase
+              }
+            ]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+      if (url.endsWith('/ops/evaluation/diagnosis/sessions/diag_running_1')) {
+        return new Response(
+          JSON.stringify({
+            session_id: 'diag_running_1',
+            task_id: 'matrix_resume_1',
+            mode: 'mix',
+            test_number: null,
+            baseline_task_id: '',
+            baseline_mode: '',
+            project_id: 'p1',
+            dataset_name: 'd1',
+            title: '为什么 mix 分数最低',
+            message_count: 2,
+            last_preview: '正在执行工具: read_run_overview',
+            created_at: '2026-12-02T05:00:00Z',
+            updated_at: '2026-12-02T05:00:10Z',
+            active_status: 'running',
+            messages: [
+              { id: 'u1', role: 'user', content: '为什么 mix 分数最低？' },
+              { id: 'a1', role: 'assistant', content: '', tools: [{ name: 'read_run_overview', ok: true }] }
+            ]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+      if (url.includes('/ops/evaluation/diagnosis/sessions/diag_running_1/stream')) {
+        streamCalled = true
+        phase = 'completed'
+        const encoder = new TextEncoder()
+        const body = new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode('event: session\ndata: {"session_id":"diag_running_1"}\n\n'))
+            controller.enqueue(
+              encoder.encode('event: tool_call\ndata: {"name":"read_run_overview","arguments":{"task_id":"matrix_resume_1"}}\n\n')
+            )
+            controller.enqueue(
+              encoder.encode('event: tool_result\ndata: {"name":"read_run_overview","ok":true,"preview":"ok"}\n\n')
+            )
+            controller.enqueue(
+              encoder.encode('event: text_delta\ndata: {"content":"重连后续流输出：mix 模式因检索噪音被稀释导致扣分。"}\n\n')
+            )
+            controller.enqueue(encoder.encode('event: done\ndata: {"tool_calls_used":1,"budget_exhausted":false}\n\n'))
+            controller.close()
+          }
+        })
+        return new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+      }
+      return new Response('{}', { status: 200 })
+    }) as typeof fetch)
+
+    const { getByText } = render(
+      <EvaluationDiagnosisDrawer
+        isOpen={true}
+        context={{ task_id: 'matrix_resume_1', mode: 'mix' }}
+        onClose={() => {}}
+      />
+    )
+
+    await waitFor(() => {
+      expect(streamCalled).toBe(true)
+      expect(getByText(/重连后续流输出：mix 模式因检索噪音被稀释导致扣分/)).toBeTruthy()
+    })
+  })
+
+  test('does not spin forever on completed historical message with empty content', async () => {
+    stubFetch((async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/ops/evaluation/diagnosis/sessions?')) {
+        return new Response(
+          JSON.stringify({
+            sessions: [
+              {
+                session_id: 'diag_hist_empty',
+                task_id: 'matrix_hist_1',
+                mode: 'mix',
+                test_number: null,
+                baseline_task_id: '',
+                baseline_mode: '',
+                project_id: 'p1',
+                dataset_name: 'd1',
+                title: '历史未完成会话',
+                message_count: 2,
+                last_preview: '',
+                created_at: '2026-12-02T05:00:00Z',
+                updated_at: '2026-12-02T05:00:10Z',
+                active_status: 'completed'
+              }
+            ]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+      if (url.endsWith('/ops/evaluation/diagnosis/sessions/diag_hist_empty')) {
+        return new Response(
+          JSON.stringify({
+            session_id: 'diag_hist_empty',
+            task_id: 'matrix_hist_1',
+            mode: 'mix',
+            test_number: null,
+            baseline_task_id: '',
+            baseline_mode: '',
+            project_id: 'p1',
+            dataset_name: 'd1',
+            title: '历史未完成会话',
+            message_count: 2,
+            last_preview: '',
+            created_at: '2026-12-02T05:00:00Z',
+            updated_at: '2026-12-02T05:00:10Z',
+            active_status: 'completed',
+            messages: [
+              { id: 'u1', role: 'user', content: '为什么？' },
+              { id: 'a1', role: 'assistant', content: '', tools: [{ name: 'read_run_overview', ok: true }] }
+            ]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+      return new Response('{}', { status: 200 })
+    }) as typeof fetch)
+
+    const { getByText, queryByText } = render(
+      <EvaluationDiagnosisDrawer
+        isOpen={true}
+        context={{ task_id: 'matrix_hist_1', mode: 'mix' }}
+        onClose={() => {}}
+      />
+    )
+
+    const restoreBtn = await waitFor(() => getByText('恢复上次对话'))
+    fireEvent.click(restoreBtn)
+
+    await waitFor(() => {
+      expect(getByText(/该轮取证已停止且未生成最终正文/)).toBeTruthy()
+      expect(queryByText(/正在取证与分析链路/)).toBeNull()
+    })
   })
 })

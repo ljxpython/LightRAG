@@ -24,13 +24,16 @@ import {
   deleteDiagnosisSession,
   DiagnosisChatMessage,
   DiagnosisRecommendedParams,
+  DiagnosisSessionDetail,
   DiagnosisSessionSummary,
+  DiagnosisStreamHandlers,
   DiagnosisTargetContext,
   formatOptimizationPlanMarkdown,
   getDiagnosisSession,
   listDiagnosisSessions,
   OptimizationPlanData,
-  streamDiagnosisChat
+  streamDiagnosisChat,
+  streamDiagnosisSession
 } from '@/api/diagnosis'
 import { cn } from '@/lib/utils'
 
@@ -349,6 +352,7 @@ export default function EvaluationDiagnosisDrawer({
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({})
   const abortRef = useRef<AbortController | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  const autoResumedKeyRef = useRef<string>('')
 
   const contextKey = useMemo(() => {
     if (!context) return ''
@@ -356,12 +360,13 @@ export default function EvaluationDiagnosisDrawer({
   }, [context])
 
   const refreshSessions = useCallback(
-    async (scope: 'current' | 'all' = historyScope) => {
-      if (!context) return
+    async (scope: 'current' | 'all' = historyScope): Promise<DiagnosisSessionSummary[]> => {
+      if (!context) return []
       setLoadingHistory(true)
       try {
         const list = await listDiagnosisSessions(scope === 'current' ? context.task_id : undefined, 30)
         setSessions(list)
+        return list
       } finally {
         setLoadingHistory(false)
       }
@@ -372,6 +377,9 @@ export default function EvaluationDiagnosisDrawer({
   useEffect(() => {
     if (!isOpen) {
       abortRef.current?.abort()
+      abortRef.current = null
+      setStreaming(false)
+      autoResumedKeyRef.current = ''
     } else if (context) {
       refreshSessions(historyScope)
     }
@@ -390,22 +398,146 @@ export default function EvaluationDiagnosisDrawer({
     }
   }, [messages, streaming])
 
-  if (!isOpen || !context) return null
+  const createStreamHandlers = useCallback(
+    (assistantId: string): DiagnosisStreamHandlers => ({
+      onSession: (sid) => {
+        setSessionId(sid)
+      },
+      onToolCall: (payload) => {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === assistantId
+              ? {
+                  ...m,
+                  tools: [...(m.tools || []), { name: payload.name, arguments: payload.arguments }]
+                }
+              : m
+          )
+        )
+      },
+      onToolResult: (payload) => {
+        setMessages((prev) =>
+          prev.map((m) => {
+            if (m.id !== assistantId) return m
+            const nextTools = [...(m.tools || [])]
+            for (let i = nextTools.length - 1; i >= 0; i--) {
+              if (nextTools[i].name === payload.name && nextTools[i].ok === undefined) {
+                nextTools[i] = { ...nextTools[i], ok: payload.ok, preview: payload.preview }
+                break
+              }
+            }
+            return { ...m, tools: nextTools }
+          })
+        )
+      },
+      onTextDelta: (delta) => {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === assistantId ? { ...m, content: m.content + delta } : m))
+        )
+      },
+      onOptimizationPlan: (plan) => {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === assistantId ? { ...m, plan } : m))
+        )
+      },
+      onError: (errMsg) => {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === assistantId ? { ...m, error: errMsg } : m))
+        )
+      },
+      onDone: (meta) => {
+        if (meta?.budget_exhausted) {
+          setMessages((prev) =>
+            prev.map((m) => (m.id === assistantId ? { ...m, budget_exhausted: true } : m))
+          )
+        }
+      }
+    }),
+    []
+  )
 
-  const handleLoadSession = async (targetSid: string) => {
-    if (streaming) return
-    setLoadingHistory(true)
-    try {
-      const detail = await getDiagnosisSession(targetSid)
-      if (detail) {
+  const attachRunningSession = useCallback(
+    async (detail: DiagnosisSessionDetail) => {
+      abortRef.current?.abort()
+      const rawMsgs = detail.messages || []
+      const lastMsg = rawMsgs[rawMsgs.length - 1]
+      const hasInProgressAssistant = lastMsg?.role === 'assistant'
+      const priorMsgs = hasInProgressAssistant ? rawMsgs.slice(0, -1) : rawMsgs
+      const assistantId = (hasInProgressAssistant && lastMsg.id) || `a-resume-${Date.now()}`
+      const assistantPlaceholder: DiagnosisChatMessage = {
+        id: assistantId,
+        role: 'assistant',
+        content: '',
+        tools: []
+      }
+
+      setSessionId(detail.session_id)
+      setMessages([...priorMsgs, assistantPlaceholder])
+      setShowHistory(false)
+      setStreaming(true)
+
+      const ctrl = new AbortController()
+      abortRef.current = ctrl
+      try {
+        await streamDiagnosisSession(detail.session_id, createStreamHandlers(assistantId), ctrl.signal, 0)
+        await refreshSessions(historyScope)
+      } catch (err) {
+        if ((err as Error).name !== 'AbortError') {
+          const msg = err instanceof Error ? err.message : String(err)
+          setMessages((prev) =>
+            prev.map((m) => (m.id === assistantId ? { ...m, error: msg } : m))
+          )
+        }
+      } finally {
+        if (abortRef.current === ctrl) {
+          setStreaming(false)
+          abortRef.current = null
+        }
+      }
+    },
+    [createStreamHandlers, historyScope, refreshSessions]
+  )
+
+  const handleLoadSession = useCallback(
+    async (targetSid: string) => {
+      if (streaming) return
+      setLoadingHistory(true)
+      let detail: DiagnosisSessionDetail | null = null
+      try {
+        detail = await getDiagnosisSession(targetSid)
+      } finally {
+        setLoadingHistory(false)
+      }
+      if (!detail) return
+      if (detail.active_status === 'running') {
+        await attachRunningSession(detail)
+      } else {
         setSessionId(detail.session_id)
         setMessages(detail.messages || [])
         setShowHistory(false)
       }
-    } finally {
-      setLoadingHistory(false)
+    },
+    [attachRunningSession, streaming]
+  )
+
+  useEffect(() => {
+    if (!isOpen || !context || streaming || messages.length > 0) return
+    if (autoResumedKeyRef.current === contextKey) return
+    const runningMatch = sessions.find(
+      (s) =>
+        s.active_status === 'running' &&
+        s.task_id === context.task_id &&
+        (s.mode || '') === (context.mode || '') &&
+        (s.test_number ?? null) === (context.test_number ?? null) &&
+        (s.baseline_task_id || '') === (context.baseline_task_id || '')
+    )
+    if (runningMatch) {
+      autoResumedKeyRef.current = contextKey
+      void handleLoadSession(runningMatch.session_id)
     }
-  }
+  }, [isOpen, context, contextKey, sessions, streaming, messages.length, handleLoadSession])
+
+  if (!isOpen || !context) return null
 
   const handleDeleteSession = async (targetSid: string) => {
     const ok = await deleteDiagnosisSession(targetSid)
@@ -493,60 +625,7 @@ export default function EvaluationDiagnosisDrawer({
           messages: historyForApi,
           question: q
         },
-        {
-          onSession: (sid) => {
-            setSessionId(sid)
-          },
-          onToolCall: (payload) => {
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantId
-                  ? {
-                      ...m,
-                      tools: [...(m.tools || []), { name: payload.name, arguments: payload.arguments }]
-                    }
-                  : m
-              )
-            )
-          },
-          onToolResult: (payload) => {
-            setMessages((prev) =>
-              prev.map((m) => {
-                if (m.id !== assistantId) return m
-                const nextTools = [...(m.tools || [])]
-                for (let i = nextTools.length - 1; i >= 0; i--) {
-                  if (nextTools[i].name === payload.name && nextTools[i].ok === undefined) {
-                    nextTools[i] = { ...nextTools[i], ok: payload.ok, preview: payload.preview }
-                    break
-                  }
-                }
-                return { ...m, tools: nextTools }
-              })
-            )
-          },
-          onTextDelta: (delta) => {
-            setMessages((prev) =>
-              prev.map((m) => (m.id === assistantId ? { ...m, content: m.content + delta } : m))
-            )
-          },
-          onOptimizationPlan: (plan) => {
-            setMessages((prev) =>
-              prev.map((m) => (m.id === assistantId ? { ...m, plan } : m))
-            )
-          },
-          onError: (errMsg) => {
-            setMessages((prev) =>
-              prev.map((m) => (m.id === assistantId ? { ...m, error: errMsg } : m))
-            )
-          },
-          onDone: (meta) => {
-            if (meta?.budget_exhausted) {
-              setMessages((prev) =>
-                prev.map((m) => (m.id === assistantId ? { ...m, budget_exhausted: true } : m))
-              )
-            }
-          }
-        },
+        createStreamHandlers(assistantId),
         ctrl.signal
       )
       await refreshSessions(historyScope)
@@ -558,8 +637,10 @@ export default function EvaluationDiagnosisDrawer({
         )
       }
     } finally {
-      setStreaming(false)
-      abortRef.current = null
+      if (abortRef.current === ctrl) {
+        setStreaming(false)
+        abortRef.current = null
+      }
     }
   }
 
@@ -723,6 +804,12 @@ export default function EvaluationDiagnosisDrawer({
                               用例 #{s.test_number}
                             </span>
                           )}
+                          {s.active_status === 'running' && (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-sky-500/15 text-sky-700 dark:text-sky-300 text-[10px] font-medium">
+                              <Loader2 className="size-2.5 animate-spin" />
+                              取证分析中...
+                            </span>
+                          )}
                         </div>
                         <div className="flex items-center gap-2 text-[10px] text-muted-foreground">
                           <span className="inline-flex items-center gap-1">
@@ -881,12 +968,17 @@ export default function EvaluationDiagnosisDrawer({
                     )}
                   </div>
                 ) : (
-                  !msg.error && (
+                  !msg.error &&
+                  (streaming && msgIdx === messages.length - 1 ? (
                     <div className="flex items-center gap-1.5 text-muted-foreground">
                       <Loader2 className="size-3.5 animate-spin text-indigo-500" />
                       <span>正在取证与分析链路...</span>
                     </div>
-                  )
+                  ) : (
+                    <div className="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded p-2">
+                      该轮取证已停止且未生成最终正文，可直接继续追问或重新发起诊断。
+                    </div>
+                  ))
                 )}
 
                 {msg.error && (
