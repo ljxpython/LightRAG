@@ -22,6 +22,8 @@ Features:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -32,6 +34,7 @@ from typing import Any, Dict, List, Optional
 import uuid
 from contextvars import ContextVar
 
+import time
 from datetime import datetime, timezone
 from dotenv import load_dotenv
 from starlette.requests import Request
@@ -51,7 +54,7 @@ load_dotenv(repo_root / ".env")
 
 from auth_middleware import KnowledgeScope, KnowledgeTokenVerifier
 from graph_explorer import GraphExplorer
-from ingest_service import KnowledgeIngestService, MIME_EXT
+from ingest_service import KnowledgeIngestService, MIME_EXT, validate_file_ref
 from locator_resolver import LocatorResolver
 from workspace_manager import TenantWorkspaceManager, apply_workspace_namespace_patch
 apply_workspace_namespace_patch()
@@ -156,6 +159,93 @@ def build_default_workspace_manager() -> TenantWorkspaceManager:
         "KNOWLEDGE_STORAGE_ROOT", str(repo_root / "sandbox_storage")
     )
     return TenantWorkspaceManager(Path(storage_root))
+
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    )
+
+
+def _verify_operation_grant(
+    grant_header: str,
+    secret: str,
+    scope: KnowledgeScope,
+    *,
+    expected_operation: str,
+    expected_request_id: Optional[str] = None,
+    expected_ref: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Verifies platform-api HMAC KnowledgeOperationGrant envelope when secret is configured."""
+    if not secret:
+        return None
+    if not grant_header:
+        raise ValueError("knowledge_upload_denied")
+    try:
+        envelope = json.loads(grant_header)
+    except Exception as exc:
+        raise ValueError("knowledge_upload_denied") from exc
+    if (
+        not isinstance(envelope, dict)
+        or envelope.get("version") != 1
+        or not isinstance(envelope.get("values"), dict)
+        or not isinstance(envelope.get("signature"), str)
+    ):
+        raise ValueError("knowledge_upload_denied")
+
+    values = envelope["values"]
+    expected_sig = hmac.new(
+        secret.encode("utf-8"),
+        f"knowledge-operation-grant\n{_canonical_json(values)}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(envelope["signature"], expected_sig):
+        raise ValueError("knowledge_upload_denied")
+
+    now = time.time()
+    iat = values.get("iat")
+    exp = values.get("exp")
+    if (
+        values.get("issuer") != "platform-api"
+        or values.get("audience") != "rag-knowledge"
+        or values.get("operation") != expected_operation
+        or type(iat) is not int
+        or type(exp) is not int
+        or iat > now + 5
+        or now >= exp
+        or exp - iat > 30
+    ):
+        raise ValueError("knowledge_upload_denied")
+
+    if values.get("tenant_id") != scope.tenant_id or str(values.get("project_id")) != str(scope.project_id):
+        raise ValueError("knowledge_upload_denied")
+    if expected_request_id and values.get("request_id") != expected_request_id:
+        raise ValueError("knowledge_upload_denied")
+    if expected_ref is not None:
+        for key in ("sha256", "size_bytes", "file_name", "mime_type"):
+            if values.get(key) != expected_ref.get(key):
+                raise ValueError("knowledge_upload_denied")
+    return values
+
+
+def _normalize_contract_doc_id(
+    raw_doc_id: str,
+    ingest_service: KnowledgeIngestService,
+    tenant_id: str,
+    project_id: str,
+) -> str:
+    """Ensures document_id returned in _Source conforms strictly to ^kd_[a-f0-9]{32}$."""
+    if re.fullmatch(r"kd_[a-f0-9]{32}", raw_doc_id or ""):
+        return raw_doc_id
+    mapping = ingest_service.tracker.get_doc_mapping(tenant_id, project_id, raw_doc_id)
+    if mapping and re.fullmatch(r"kd_[a-f0-9]{32}", mapping.get("document_id") or ""):
+        return mapping["document_id"]
+    m_doc = re.fullmatch(r"doc-([a-f0-9]{32})", raw_doc_id or "")
+    if m_doc:
+        return f"kd_{m_doc.group(1)}"
+    digest = hashlib.sha256((raw_doc_id or "unknown").encode("utf-8")).hexdigest()[:32]
+    return f"kd_{digest}"
 
 
 def create_mcp_server(
@@ -277,25 +367,42 @@ def create_mcp_server(
         seen = set()
         retrieval_id = uuid.uuid4().hex[:12]
 
-        # Normalize filter document_ids if provided
-        allowed_docs = set(document_ids) if document_ids else None
+        # Normalize filter document_ids (expand kd_... <-> internal_doc_id)
+        allowed_docs: Optional[set[str]] = None
+        if document_ids:
+            allowed_docs = set()
+            for did in document_ids:
+                allowed_docs.add(did)
+                mapping = ingest_service.tracker.get_doc_mapping(
+                    scope.tenant_id, scope.project_id, did
+                )
+                if mapping:
+                    if mapping.get("document_id"):
+                        allowed_docs.add(mapping["document_id"])
+                    if mapping.get("internal_doc_id"):
+                        allowed_docs.add(mapping["internal_doc_id"])
 
         for idx, c in enumerate(chunks):
             content = (c.get("content") or "").strip()
             if not content:
                 continue
-            chunk_id = c.get("chunk_id") or f"chunk-{idx}"
+            raw_chunk_id = c.get("chunk_id") or f"chunk-{idx}"
+            chunk_id = re.sub(r"[^A-Za-z0-9_.:-]", "_", raw_chunk_id)[:128] or f"chunk-{idx}"
             if chunk_id in seen:
                 continue
             seen.add(chunk_id)
 
             file_path = c.get("file_path") or "document.pdf"
-            doc_id = c.get("full_doc_id") or "kd_00000000000000000000000000000000"
+            raw_doc_id = c.get("full_doc_id") or "kd_00000000000000000000000000000000"
             if chunk_id.startswith("kd_"):
-                doc_id = chunk_id.split("-")[0]
+                raw_doc_id = chunk_id.split("-")[0]
+
+            doc_id = _normalize_contract_doc_id(
+                raw_doc_id, ingest_service, scope.tenant_id, scope.project_id
+            )
 
             # Document filtering
-            if allowed_docs is not None and doc_id not in allowed_docs:
+            if allowed_docs is not None and raw_doc_id not in allowed_docs and doc_id not in allowed_docs:
                 continue
 
             # Title sanitization: Must match platform regex r"^\[\d{1,2}\] [^/\\\r\n]{1,160}$"
@@ -398,17 +505,24 @@ def create_mcp_server(
         """Returns indexing status of a specific document."""
         scope = _get_current_scope()
         doc_id = (document_id or "").strip()
+        lookup_ids = [doc_id]
+        mapping = ingest_service.tracker.get_doc_mapping(scope.tenant_id, scope.project_id, doc_id)
+        if mapping and mapping.get("internal_doc_id") and mapping["internal_doc_id"] not in lookup_ids:
+            lookup_ids.append(mapping["internal_doc_id"])
         status_val = "ready"
         try:
             async with mgr.acquire_read_lease(scope.tenant_id, scope.project_id) as rag:
                 if hasattr(rag, "doc_status") and rag.doc_status is not None:
                     if hasattr(rag.doc_status, "get_docs_by_ids"):
-                        found = await rag.doc_status.get_docs_by_ids([doc_id])
-                        if found and doc_id in found:
-                            raw = str(found[doc_id].get("status", "ready")).lower()
-                            status_val = "ready" if raw in ("processed", "ready") else raw
+                        found = await rag.doc_status.get_docs_by_ids(lookup_ids)
+                        if found:
+                            for lid in lookup_ids:
+                                if lid in found:
+                                    raw = str(found[lid].get("status", "ready")).lower()
+                                    status_val = "ready" if raw in ("processed", "ready") else raw
+                                    break
                     elif hasattr(rag.doc_status, "get_full_docs_by_ids"):
-                        found = await rag.doc_status.get_full_docs_by_ids([doc_id])
+                        found = await rag.doc_status.get_full_docs_by_ids(lookup_ids)
                         if found:
                             raw = str(found[0].get("status", "ready")).lower()
                             status_val = "ready" if raw in ("processed", "ready") else raw
@@ -445,9 +559,39 @@ def create_mcp_server(
                 except Exception as e:
                     logger.warning(f"Failed to auto-heal project meta on submit: {e}")
 
+        upload_id = ""
+        grant_header = ""
+        try:
+            from fastmcp.server.dependencies import get_http_headers
+            http_headers = get_http_headers(include_all=True) or {}
+            upload_id = (http_headers.get("x-knowledge-upload-id") or "").strip()
+            grant_header = (http_headers.get("x-knowledge-operation-grant") or "").strip()
+        except Exception:
+            pass
+
+        if upload_id:
+            staged = ingest_service.get_staged_upload(scope.tenant_id, scope.project_id, upload_id)
+            if not staged:
+                return {"status": "error", "error_code": "invalid_upload_id"}
+            if verifier.dynamic_secret:
+                try:
+                    _verify_operation_grant(
+                        grant_header,
+                        verifier.dynamic_secret,
+                        scope,
+                        expected_operation="upload",
+                        expected_request_id=staged["request_id"],
+                        expected_ref=file_ref if isinstance(file_ref, dict) else None,
+                    )
+                except ValueError as ve:
+                    return {"status": "error", "error_code": str(ve)}
+
         try:
             receipt = ingest_service.submit_document(
-                scope.tenant_id, scope.project_id, file_ref
+                scope.tenant_id,
+                scope.project_id,
+                file_ref,
+                staged_upload_id=upload_id or None,
             )
             return receipt
         except ValueError as ve:
@@ -581,6 +725,66 @@ def create_mcp_server(
                     pass
             return KnowledgeScope(tenant_id=t_param, project_id=p_param)
         return verifier.resolve_default_or_first_scope()
+
+    # REST Endpoint 0: Cross-machine upload staging (runtime-service -> LightRAG)
+    @server.custom_route("/internal/knowledge/uploads/{request_id}", methods=["PUT", "GET"])
+    async def staged_upload_route(req: Request) -> JSONResponse:
+        scope = _resolve_scope_from_request(req)
+        request_id = (req.path_params.get("request_id") or "").strip()
+        if not re.fullmatch(r"kr_[a-f0-9]{32}", request_id):
+            return JSONResponse({"error": "invalid_request_id"}, status_code=400)
+
+        grant_header = (req.headers.get("x-knowledge-operation-grant") or "").strip()
+
+        if req.method == "GET":
+            if verifier.dynamic_secret:
+                try:
+                    _verify_operation_grant(
+                        grant_header,
+                        verifier.dynamic_secret,
+                        scope,
+                        expected_operation="upload",
+                        expected_request_id=request_id,
+                    )
+                except ValueError:
+                    return JSONResponse({"error": "knowledge_upload_denied"}, status_code=403)
+            staged_receipt = ingest_service.get_staged_receipt(
+                scope.tenant_id, scope.project_id, request_id
+            )
+            if not staged_receipt:
+                return JSONResponse({"error": "not_found"}, status_code=404)
+            return JSONResponse(staged_receipt)
+
+        # PUT: receive raw file bytes + FileRef metadata
+        raw_ref_header = (req.headers.get("x-knowledge-file-ref") or "").strip()
+        if not raw_ref_header:
+            return JSONResponse({"error": "invalid_file_ref"}, status_code=400)
+        try:
+            file_ref = validate_file_ref(json.loads(raw_ref_header))
+        except Exception:
+            return JSONResponse({"error": "invalid_file_ref"}, status_code=400)
+
+        if verifier.dynamic_secret:
+            try:
+                _verify_operation_grant(
+                    grant_header,
+                    verifier.dynamic_secret,
+                    scope,
+                    expected_operation="upload",
+                    expected_request_id=request_id,
+                    expected_ref=file_ref,
+                )
+            except ValueError:
+                return JSONResponse({"error": "knowledge_upload_denied"}, status_code=403)
+
+        body = await req.body()
+        try:
+            upload_id = ingest_service.stage_upload(
+                scope.tenant_id, scope.project_id, request_id, file_ref, body
+            )
+        except ValueError as ve:
+            return JSONResponse({"error": str(ve)}, status_code=400)
+        return JSONResponse({"upload_id": upload_id})
 
     # REST Endpoint 1: Capabilities
     @server.custom_route("/internal/knowledge/capabilities", methods=["GET"])

@@ -21,9 +21,23 @@ import {
   type FileTypesState
 } from '@/lib/fileTypes'
 import { errorMessage } from '@/lib/utils'
-import { getSupportedFileTypes, uploadDocument } from '@/api/lightrag'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue
+} from '@/components/ui/Select'
+import Input from '@/components/ui/Input'
+import Checkbox from '@/components/ui/Checkbox'
+import {
+  getSupportedFileTypes,
+  uploadDocument,
+  type ChunkStrategyOption,
+  type ChunkUploadParams
+} from '@/api/lightrag'
 
-import { UploadIcon, Loader2 } from 'lucide-react'
+import { UploadIcon, Loader2, SlidersHorizontal, ChevronDown } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 interface UploadDocumentsDialogProps {
@@ -47,6 +61,11 @@ export default function UploadDocumentsDialog({
   const [progresses, setProgresses] = useState<Record<string, number>>({})
   const [fileErrors, setFileErrors] = useState<Record<string, string>>({})
   const [fileTypes, setFileTypes] = useState<FileTypesState>({ status: 'idle' })
+  const [chunkStrategy, setChunkStrategy] = useState<ChunkStrategyOption>('auto')
+  const [showChunkParams, setShowChunkParams] = useState(false)
+  const [chunkTokenSize, setChunkTokenSize] = useState('')
+  const [chunkOverlapSize, setChunkOverlapSize] = useState('')
+  const [dropReferences, setDropReferences] = useState(false)
 
   // Fetch the live allowlist + engine capability matrix while the dialog is
   // open. `loading` is entered synchronously in onOpenChange (not here) so
@@ -98,8 +117,53 @@ export default function UploadDocumentsDialog({
     [setProgresses, setFileErrors, t]
   )
 
+  const buildChunkingPayload = useCallback((): {
+    payload?: { strategy: ChunkStrategyOption; params?: ChunkUploadParams }
+    error?: string
+  } => {
+    if (chunkStrategy === 'auto') {
+      return { payload: { strategy: 'auto' } }
+    }
+    const params: ChunkUploadParams = {}
+    if (chunkTokenSize.trim()) {
+      const n = Number(chunkTokenSize.trim())
+      if (!Number.isInteger(n) || n < 1) {
+        return { error: '分块大小 (chunk_token_size) 必须是正整数' }
+      }
+      params.chunk_token_size = n
+    }
+    if (chunkStrategy !== 'V' && chunkOverlapSize.trim()) {
+      const o = Number(chunkOverlapSize.trim())
+      if (!Number.isInteger(o) || o < 0) {
+        return { error: '重叠大小 (chunk_overlap_token_size) 必须是非负整数' }
+      }
+      params.chunk_overlap_token_size = o
+    }
+    if (
+      params.chunk_token_size !== undefined &&
+      params.chunk_overlap_token_size !== undefined &&
+      params.chunk_overlap_token_size >= params.chunk_token_size
+    ) {
+      return { error: '重叠大小必须小于分块大小 (overlap < chunk_token_size)' }
+    }
+    if (chunkStrategy === 'P' && dropReferences) {
+      params.drop_references = true
+    }
+    return {
+      payload: {
+        strategy: chunkStrategy,
+        params: Object.keys(params).length > 0 ? params : undefined
+      }
+    }
+  }, [chunkStrategy, chunkTokenSize, chunkOverlapSize, dropReferences])
+
   const handleDocumentsUpload = useCallback(
     async (filesToUpload: File[]) => {
+      const { payload: chunkingPayload, error: chunkError } = buildChunkingPayload()
+      if (chunkError) {
+        toast.error(chunkError)
+        return
+      }
       setIsUploading(true)
       let hasSuccessfulUpload = false
 
@@ -138,13 +202,17 @@ export default function UploadDocumentsDialog({
               [file.name]: 0
             }))
 
-            const result = await uploadDocument(file, (percentCompleted: number) => {
-              console.debug(t('documentPanel.uploadDocuments.single.uploading', { name: file.name, percent: percentCompleted }))
-              setProgresses((pre) => ({
-                ...pre,
-                [file.name]: percentCompleted
-              }))
-            })
+            const result = await uploadDocument(
+              file,
+              (percentCompleted: number) => {
+                console.debug(t('documentPanel.uploadDocuments.single.uploading', { name: file.name, percent: percentCompleted }))
+                setProgresses((pre) => ({
+                  ...pre,
+                  [file.name]: percentCompleted
+                }))
+              },
+              chunkingPayload
+            )
 
             if (result.status !== 'success') {
               uploadErrors[file.name] = result.message
@@ -232,6 +300,11 @@ export default function UploadDocumentsDialog({
           }
           if (!hasErrors) {
             setSelectedFiles([])
+            setChunkStrategy('auto')
+            setShowChunkParams(false)
+            setChunkTokenSize('')
+            setChunkOverlapSize('')
+            setDropReferences(false)
             setOpen(false)
           }
         }
@@ -242,7 +315,7 @@ export default function UploadDocumentsDialog({
         setIsUploading(false)
       }
     },
-    [setIsUploading, setProgresses, setFileErrors, t, onDocumentsUploaded, onUploadBatchAccepted]
+    [setIsUploading, setProgresses, setFileErrors, t, onDocumentsUploaded, onUploadBatchAccepted, buildChunkingPayload]
   )
 
   const uploaderInputs = deriveUploaderInputs(fileTypes)
@@ -268,6 +341,11 @@ export default function UploadDocumentsDialog({
           setProgresses({})
           setFileErrors({})
           setFileTypes({ status: 'idle' })
+          setChunkStrategy('auto')
+          setShowChunkParams(false)
+          setChunkTokenSize('')
+          setChunkOverlapSize('')
+          setDropReferences(false)
         }
         setOpen(nextOpen)
       }}
@@ -284,6 +362,91 @@ export default function UploadDocumentsDialog({
             {t('documentPanel.uploadDocuments.description')}
           </DialogDescription>
         </DialogHeader>
+        <div className="rounded-lg border border-border/60 bg-muted/20 p-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <SlidersHorizontal className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+              <span className="text-xs font-medium text-foreground shrink-0">切分策略</span>
+              <Select
+                value={chunkStrategy}
+                onValueChange={(v) => setChunkStrategy(v as ChunkStrategyOption)}
+                disabled={isUploading}
+              >
+                <SelectTrigger className="h-8 text-xs w-[270px]">
+                  <SelectValue placeholder="选择切分策略" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="auto">自动按格式路由（推荐 · PDF/Word→P · MD→R · TXT→F）</SelectItem>
+                  <SelectItem value="P">P · 段落语义切分（保留完整段落边界）</SelectItem>
+                  <SelectItem value="R">R · 递归字符切分（按标题/段落分隔符降级）</SelectItem>
+                  <SelectItem value="V">V · 语义向量切分（按句向量相似度拐点）</SelectItem>
+                  <SelectItem value="F">F · 固定 Token 切分（固定窗口 + Overlap）</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            {chunkStrategy !== 'auto' && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-7 px-2 text-xs text-muted-foreground"
+                onClick={() => setShowChunkParams((prev) => !prev)}
+                disabled={isUploading}
+              >
+                <span>高级参数</span>
+                <ChevronDown className={`h-3.5 w-3.5 ml-1 transition-transform ${showChunkParams ? 'rotate-180' : ''}`} />
+              </Button>
+            )}
+          </div>
+          {chunkStrategy !== 'auto' && showChunkParams && (
+            <div className="grid grid-cols-2 gap-2.5 pt-2 border-t border-border/50">
+              <div className="space-y-1">
+                <label className="text-[11px] text-muted-foreground block">
+                  分块 Token 上限 (chunk_token_size)
+                </label>
+                <Input
+                  type="number"
+                  min={1}
+                  placeholder={chunkStrategy === 'P' ? '默认 2000' : '默认 1200'}
+                  value={chunkTokenSize}
+                  onChange={(e) => setChunkTokenSize(e.target.value)}
+                  className="h-8 text-xs"
+                  disabled={isUploading}
+                />
+              </div>
+              {chunkStrategy !== 'V' ? (
+                <div className="space-y-1">
+                  <label className="text-[11px] text-muted-foreground block">
+                    重叠 Token (chunk_overlap_token_size)
+                  </label>
+                  <Input
+                    type="number"
+                    min={0}
+                    placeholder="默认 100"
+                    value={chunkOverlapSize}
+                    onChange={(e) => setChunkOverlapSize(e.target.value)}
+                    className="h-8 text-xs"
+                    disabled={isUploading}
+                  />
+                </div>
+              ) : (
+                <div className="flex items-end pb-1.5 text-[11px] text-muted-foreground">
+                  语义向量切分按句向量拐点切分，不使用 Overlap
+                </div>
+              )}
+              {chunkStrategy === 'P' && (
+                <label className="col-span-2 flex items-center gap-2 text-xs text-muted-foreground pt-0.5 cursor-pointer">
+                  <Checkbox
+                    checked={dropReferences}
+                    onCheckedChange={(checked) => setDropReferences(checked === true)}
+                    disabled={isUploading}
+                  />
+                  <span>自动过滤文末参考文献区块 (drop_references)</span>
+                </label>
+              )}
+            </div>
+          )}
+        </div>
         <FileUploader
           value={selectedFiles}
           onValueChange={setSelectedFiles}

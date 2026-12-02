@@ -36,14 +36,25 @@ import {
   DocStatusResponse,
   DocumentsRequest,
   PaginatedDocsResponse,
-  PaginationInfo
+  PaginationInfo,
+  rechunkDocument,
+  type ChunkStrategyOption,
+  type ChunkUploadParams
 } from '@/api/lightrag'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue
+} from '@/components/ui/Select'
+import Input from '@/components/ui/Input'
 import { errorMessage } from '@/lib/utils'
 import { toast } from 'sonner'
 import { useBackendState } from '@/stores/state'
 import { copyToClipboard } from '@/utils/clipboard'
 
-import { RefreshCwIcon, ActivityIcon, ArrowUpIcon, ArrowDownIcon, RotateCcwIcon, CheckSquareIcon, XIcon, AlertTriangle, Info, CopyIcon, Folder, FolderPlus, Files } from 'lucide-react'
+import { RefreshCwIcon, ActivityIcon, ArrowUpIcon, ArrowDownIcon, RotateCcwIcon, CheckSquareIcon, XIcon, AlertTriangle, Info, CopyIcon, Folder, FolderPlus, Files, Scissors } from 'lucide-react'
 import PipelineStatusDialog from '@/components/documents/PipelineStatusDialog'
 import FolderTree from '@/features/documents/FolderTree'
 import DocumentInspector from '@/components/documents/DocumentInspector'
@@ -102,6 +113,181 @@ const hasActiveDocumentsStatus = (counts: Record<string, number>): boolean =>
   getAggregateCount(counts, 'PROCESSING', 'processing', 'PARSING', 'parsing', 'ANALYZING', 'analyzing') > 0 ||
   getCountValue(counts, 'PENDING', 'pending') > 0 ||
   getCountValue(counts, 'PREPROCESSED', 'preprocessed') > 0
+
+
+function RechunkDocumentButton({
+  doc,
+  onSuccess
+}: {
+  doc: DocStatusResponse
+  onSuccess: () => void
+}) {
+  const [open, setOpen] = useState(false)
+  const [strategy, setStrategy] = useState<ChunkStrategyOption>('P')
+  const [chunkTokenSize, setChunkTokenSize] = useState('')
+  const [chunkOverlapSize, setChunkOverlapSize] = useState('')
+  const [dropReferences, setDropReferences] = useState(false)
+  const [submitting, setSubmitting] = useState(false)
+
+  const handleSubmit = async () => {
+    const params: ChunkUploadParams = {}
+    if (chunkTokenSize.trim()) {
+      const n = Number(chunkTokenSize.trim())
+      if (!Number.isInteger(n) || n < 1) {
+        toast.error('分块大小必须是正整数')
+        return
+      }
+      params.chunk_token_size = n
+    }
+    if (strategy !== 'V' && chunkOverlapSize.trim()) {
+      const o = Number(chunkOverlapSize.trim())
+      if (!Number.isInteger(o) || o < 0) {
+        toast.error('重叠大小必须是非负整数')
+        return
+      }
+      params.chunk_overlap_token_size = o
+    }
+    if (
+      params.chunk_token_size !== undefined &&
+      params.chunk_overlap_token_size !== undefined &&
+      params.chunk_overlap_token_size >= params.chunk_token_size
+    ) {
+      toast.error('重叠大小必须小于分块大小')
+      return
+    }
+    if (strategy === 'P' && dropReferences) {
+      params.drop_references = true
+    }
+
+    setSubmitting(true)
+    try {
+      const res = await rechunkDocument(
+        doc.id,
+        strategy,
+        Object.keys(params).length > 0 ? params : undefined
+      )
+      toast.success(res.message || '已触发按新策略重新切分入库')
+      setOpen(false)
+      onSuccess()
+    } catch (err) {
+      toast.error(`重切失败: ${errorMessage(err)}`)
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <DialogTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-7 w-7 text-muted-foreground hover:text-primary"
+              aria-label="重新切分策略"
+            >
+              <Scissors className="h-3.5 w-3.5" />
+            </Button>
+          </DialogTrigger>
+        </TooltipTrigger>
+        <TooltipContent side="top">更换切分策略并重建索引</TooltipContent>
+      </Tooltip>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>更换切分策略并重建索引</DialogTitle>
+          <DialogDescription>
+            针对「{extractDocumentTitle(doc)}」：将删除旧切片与图谱记录，并按新策略重新解析入库。
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-3 py-2">
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-foreground block">目标切分策略</label>
+            <Select
+              value={strategy}
+              onValueChange={(v) => setStrategy(v as ChunkStrategyOption)}
+              disabled={submitting}
+            >
+              <SelectTrigger className="h-8 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="P">P · 段落语义切分（推荐长文档）</SelectItem>
+                <SelectItem value="R">R · 递归字符切分（推荐 Markdown）</SelectItem>
+                <SelectItem value="V">V · 语义向量切分（句向量拐点）</SelectItem>
+                <SelectItem value="F">F · 固定 Token 切分（固定窗口 + Overlap）</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div className="space-y-1">
+              <label className="text-[11px] text-muted-foreground block">分块大小 (可选)</label>
+              <Input
+                type="number"
+                min={1}
+                placeholder={strategy === 'P' ? '默认 2000' : '默认 1200'}
+                value={chunkTokenSize}
+                onChange={(e) => setChunkTokenSize(e.target.value)}
+                className="h-8 text-xs"
+                disabled={submitting}
+              />
+            </div>
+            {strategy !== 'V' && (
+              <div className="space-y-1">
+                <label className="text-[11px] text-muted-foreground block">重叠大小 (可选)</label>
+                <Input
+                  type="number"
+                  min={0}
+                  placeholder="默认 100"
+                  value={chunkOverlapSize}
+                  onChange={(e) => setChunkOverlapSize(e.target.value)}
+                  className="h-8 text-xs"
+                  disabled={submitting}
+                />
+              </div>
+            )}
+          </div>
+          {strategy === 'P' && (
+            <label className="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer">
+              <Checkbox
+                checked={dropReferences}
+                onCheckedChange={(checked) => setDropReferences(checked === true)}
+                disabled={submitting}
+              />
+              <span>自动过滤文末参考文献 (drop_references)</span>
+            </label>
+          )}
+        </div>
+        <div className="flex justify-end gap-2 pt-2">
+          <Button variant="outline" size="sm" onClick={() => setOpen(false)} disabled={submitting}>
+            取消
+          </Button>
+          <Button variant="default" size="sm" onClick={handleSubmit} disabled={submitting}>
+            {submitting ? '正在提交...' : '确认重切'}
+          </Button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+const getChunkStrategyBadge = (doc: DocStatusResponse) => {
+  const rawOpts = String(doc.metadata?.process_options || '')
+  const method = String(doc.metadata?.extraction_meta?.chunk_method || '')
+  if (rawOpts.includes('P') || method === 'paragraph_semantic') {
+    return { label: 'P · 段落语义', cls: 'bg-violet-500/10 text-violet-600 border-violet-500/20' }
+  }
+  if (rawOpts.includes('R') || method === 'recursive_character') {
+    return { label: 'R · 递归字符', cls: 'bg-sky-500/10 text-sky-600 border-sky-500/20' }
+  }
+  if (rawOpts.includes('V') || method === 'semantic_vector') {
+    return { label: 'V · 语义向量', cls: 'bg-amber-500/10 text-amber-600 border-amber-500/20' }
+  }
+  if (rawOpts.includes('C') || method === 'custom') {
+    return { label: 'C · 自定义', cls: 'bg-fuchsia-500/10 text-fuchsia-600 border-fuchsia-500/20' }
+  }
+  return { label: 'F · 固定块', cls: 'bg-slate-500/10 text-slate-600 border-slate-500/20' }
+}
 
 const getDisplayFileName = (doc: DocStatusResponse, maxLength: number = 28): string => {
   const title = extractDocumentTitle(doc);
@@ -1961,6 +2147,14 @@ export default function DocumentManager() {
                             <TableCell className="py-3 w-24 text-xs text-muted-foreground">
                               <div className="font-medium text-foreground">{formatFileSize(doc.content_length)}</div>
                               <div className="text-[10px] text-muted-foreground/70">{doc.chunks_count ?? 1} chunks</div>
+                              {(() => {
+                                const badge = getChunkStrategyBadge(doc)
+                                return (
+                                  <span className={cn('inline-block mt-0.5 px-1.5 py-0.2 text-[9px] font-medium rounded border', badge.cls)}>
+                                    {badge.label}
+                                  </span>
+                                )
+                              })()}
                             </TableCell>
 
                             {/* 5. Updated */}
@@ -2000,6 +2194,7 @@ export default function DocumentManager() {
                             {/* 7. Actions */}
                             <TableCell className="py-3 w-24 text-right pr-5">
                               <div className="flex items-center justify-end gap-1">
+                                <RechunkDocumentButton doc={doc} onSuccess={() => fetchDocuments()} />
                                 <DocumentInspector docId={doc.id} fileName={extractDocumentTitle(doc)} />
                               </div>
                             </TableCell>

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
-from fastapi import APIRouter, FastAPI, HTTPException, Query, Request, Response
+from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -65,6 +65,7 @@ apply_workspace_namespace_patch()
 from image_vlm_parser import register_image_vlm_engine
 
 register_image_vlm_engine()
+from chunking_routing import attach_tenant_source_resolver, resolve_upload_chunking_directives
 
 logger = logging.getLogger("webui_relay")
 
@@ -723,6 +724,8 @@ async def get_document_raw(
     target_dir = resolve_project_working_dir(t_id, p_id)
 
     candidate_paths = [
+        storage_root / t_id / p_id / "managed_assets" / clean_name,
+        storage_root / t_id / p_id / "managed_assets" / "__parsed__" / clean_name,
         repo_root / "eval_data" / "__parsed__" / clean_name,
         repo_root / "eval_data" / clean_name,
         target_dir / clean_name,
@@ -759,6 +762,292 @@ async def get_document_raw(
     }
     media_type = content_types.get(suffix, "application/octet-stream")
     return FileResponse(found_file, media_type=media_type)
+
+
+_ops_upload_tasks: set[asyncio.Task] = set()
+
+
+async def _run_ops_upload_pipeline(
+    rag: Any,
+    target_file: Path,
+    track_id: str,
+    parse_engine_field: str,
+    process_options: str,
+    chunk_options: Dict[str, Any],
+) -> None:
+    """Enqueues and processes an uploaded document with per-document chunking options."""
+    try:
+        from lightrag.constants import FULL_DOCS_FORMAT_PENDING_PARSE
+
+        enqueue_kwargs: Dict[str, Any] = {
+            "file_paths": str(target_file),
+            "track_id": track_id,
+            "docs_format": FULL_DOCS_FORMAT_PENDING_PARSE,
+            "parse_engine": parse_engine_field,
+            "process_options": process_options,
+            "chunk_options": chunk_options,
+        }
+        await rag.apipeline_enqueue_documents("", **enqueue_kwargs)
+        await rag.apipeline_process_enqueue_documents()
+    except Exception as exc:
+        logger.error(f"[/ops/documents/upload] background pipeline error for {target_file.name}: {exc}", exc_info=True)
+
+
+@ops_router.post("/documents/upload")
+async def upload_document_with_chunking(
+    file: UploadFile = File(...),
+    chunk_strategy: str = Form("auto"),
+    chunk_params: Optional[str] = Form(None),
+):
+    """Uploads a document into the active tenant/project with explicit per-document chunking strategy."""
+    from lightrag.api.routers.document_routes import (
+        get_existing_doc_by_file_path_candidates,
+        sanitize_filename,
+    )
+    from lightrag.parser.routing import (
+        FilenameParserHintError,
+        parser_engine_supports_suffix,
+        parser_suffix,
+    )
+    from lightrag.utils import generate_track_id
+
+    tenant_id, project_id = current_workspace_ctx.get()
+    rag = await dynamic_rag_proxy.ensure_instance(tenant_id, project_id)
+
+    managed_dir = storage_root / tenant_id / project_id / "managed_assets"
+    managed_dir.mkdir(parents=True, exist_ok=True)
+    attach_tenant_source_resolver(rag, [managed_dir])
+
+    safe_filename = sanitize_filename(file.filename or "", managed_dir)
+
+    parsed_params: Optional[Dict[str, Any]] = None
+    if chunk_params and chunk_params.strip():
+        try:
+            loaded = json.loads(chunk_params)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid chunk_params JSON: {exc}")
+        if not isinstance(loaded, dict):
+            raise HTTPException(status_code=422, detail="chunk_params must be a JSON object")
+        parsed_params = loaded
+
+    try:
+        resolved = resolve_upload_chunking_directives(
+            safe_filename,
+            chunk_strategy=chunk_strategy,
+            chunk_params=parsed_params,
+            addon_params=getattr(rag, "addon_params", None),
+            require_external_endpoint=True,
+        )
+    except FilenameParserHintError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    suffix = parser_suffix(safe_filename)
+    if not parser_engine_supports_suffix(resolved.engine, suffix):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file type '.{suffix}' for parser engine '{resolved.engine}'",
+        )
+
+    if hasattr(rag, "doc_status") and rag.doc_status is not None:
+        existing_doc = await get_existing_doc_by_file_path_candidates(
+            rag.doc_status, Path(safe_filename)
+        )
+        if existing_doc:
+            status = str(existing_doc.get("status") or "unknown")
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Document storage already contains '{safe_filename}' "
+                    f"(Status: {status}). Delete the existing record or use rechunk before re-uploading."
+                ),
+            )
+
+    max_size = getattr(global_args, "max_upload_size", None)
+    tmp_path = managed_dir / f".upload_{os.getpid()}_{id(file)}_{safe_filename}.tmp"
+    target_file = managed_dir / safe_filename
+    bytes_written = 0
+    try:
+        with open(tmp_path, "wb") as out_f:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                bytes_written += len(chunk)
+                if max_size and max_size > 0 and bytes_written > max_size:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File too large. Maximum size: {max_size / 1024 / 1024:.1f}MB",
+                    )
+                out_f.write(chunk)
+        os.replace(tmp_path, target_file)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+    track_id = generate_track_id("upload")
+    task = asyncio.create_task(
+        _run_ops_upload_pipeline(
+            rag=rag,
+            target_file=target_file,
+            track_id=track_id,
+            parse_engine_field=resolved.parse_engine,
+            process_options=resolved.process_options,
+            chunk_options=resolved.chunk_options,
+        )
+    )
+    _ops_upload_tasks.add(task)
+    task.add_done_callback(_ops_upload_tasks.discard)
+
+    return {
+        "status": "success",
+        "message": f"File '{safe_filename}' uploaded with strategy '{resolved.strategy_key}' ({resolved.process_options}).",
+        "track_id": track_id,
+        "process_options": resolved.process_options,
+        "strategy": resolved.strategy_key,
+        "chunk_options": resolved.chunk_options,
+    }
+
+
+
+
+class RechunkDocumentRequest(BaseModel):
+    doc_id: str
+    chunk_strategy: str = "P"
+    chunk_params: Optional[Dict[str, Any]] = None
+
+
+@ops_router.post("/documents/rechunk")
+async def rechunk_existing_document(payload: RechunkDocumentRequest):
+    """Deletes an existing document and re-ingests its original source file under a new chunking strategy."""
+    from lightrag.parser.routing import FilenameParserHintError
+    from lightrag.utils import generate_track_id
+
+    doc_id = (payload.doc_id or "").strip()
+    if not doc_id:
+        raise HTTPException(status_code=400, detail="doc_id is required")
+
+    tenant_id, project_id = current_workspace_ctx.get()
+    rag = await dynamic_rag_proxy.ensure_instance(tenant_id, project_id)
+
+    doc_record: Optional[Dict[str, Any]] = None
+    if hasattr(rag, "doc_status") and rag.doc_status is not None:
+        if hasattr(rag.doc_status, "get_docs_by_ids"):
+            found = await rag.doc_status.get_docs_by_ids([doc_id])
+            if found and doc_id in found:
+                doc_record = found[doc_id]
+        elif hasattr(rag.doc_status, "get_by_id"):
+            doc_record = await rag.doc_status.get_by_id(doc_id)
+
+    if not doc_record:
+        raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found")
+
+    full_doc_rec: Optional[Dict[str, Any]] = None
+    if hasattr(rag, "full_docs") and rag.full_docs is not None and hasattr(rag.full_docs, "get_by_id"):
+        try:
+            full_doc_rec = await rag.full_docs.get_by_id(doc_id)
+        except Exception:
+            full_doc_rec = None
+
+    candidate_names: List[str] = []
+    for raw_name in (
+        full_doc_rec.get("source_file") if isinstance(full_doc_rec, dict) else getattr(full_doc_rec, "source_file", None),
+        full_doc_rec.get("file_path") if isinstance(full_doc_rec, dict) else getattr(full_doc_rec, "file_path", None),
+        doc_record.get("file_path") if isinstance(doc_record, dict) else getattr(doc_record, "file_path", None),
+    ):
+        if raw_name and str(raw_name).strip() and str(raw_name).strip() != "unknown_source":
+            b = Path(str(raw_name).strip()).name
+            if b and b not in candidate_names:
+                candidate_names.append(b)
+
+    if not candidate_names:
+        raise HTTPException(
+            status_code=404,
+            detail="source_file_not_found: 该文档缺少原始文件名记录，请删除后重新上传并选择新切分策略",
+        )
+
+    managed_dir = storage_root / tenant_id / project_id / "managed_assets"
+    managed_dir.mkdir(parents=True, exist_ok=True)
+    target_dir = resolve_project_working_dir(tenant_id, project_id)
+
+    search_roots = [
+        managed_dir,
+        managed_dir / "__parsed__",
+        Path(getattr(global_args, "input_dir", repo_root / "eval_data")),
+        Path(getattr(global_args, "input_dir", repo_root / "eval_data")) / "__parsed__", 
+        repo_root / "eval_data",
+        repo_root / "eval_data" / "__parsed__",
+        target_dir,
+        Path.cwd() / "inputs",
+    ]
+
+    found_source: Optional[Path] = None
+    matched_name = candidate_names[0]
+    for root in search_roots:
+        if not root.exists():
+            continue
+        for cname in candidate_names:
+            cand = root / cname
+            if cand.is_file():
+                found_source = cand
+                matched_name = cname
+                break
+        if found_source is not None:
+            break
+
+    if found_source is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"source_file_not_found: 未在工作区找到源文件 '{candidate_names[0]}'，请删除后重新上传并选择新切分策略",
+        )
+
+    try:
+        resolved = resolve_upload_chunking_directives(
+            matched_name,
+            chunk_strategy=payload.chunk_strategy,
+            chunk_params=payload.chunk_params,
+            addon_params=getattr(rag, "addon_params", None),
+            require_external_endpoint=True,
+        )
+    except FilenameParserHintError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    # Persist copy in tenant managed_assets before deleting old record
+    managed_file = managed_dir / matched_name
+    if found_source.resolve() != managed_file.resolve():
+        shutil.copy2(found_source, managed_file)
+    attach_tenant_source_resolver(rag, [managed_dir])
+
+    await rag.adelete_by_doc_id(doc_id)
+
+    track_id = generate_track_id("rechunk")
+    task = asyncio.create_task(
+        _run_ops_upload_pipeline(
+            rag=rag,
+            target_file=managed_file,
+            track_id=track_id,
+            parse_engine_field=resolved.parse_engine,
+            process_options=resolved.process_options,
+            chunk_options=resolved.chunk_options,
+        )
+    )
+    _ops_upload_tasks.add(task)
+    task.add_done_callback(_ops_upload_tasks.discard)
+
+    return {
+        "status": "success",
+        "message": f"Document '{matched_name}' scheduled for re-chunking with strategy '{resolved.strategy_key}' ({resolved.process_options}).",
+        "track_id": track_id,
+        "process_options": resolved.process_options,
+        "strategy": resolved.strategy_key,
+    }
 
 
 @ops_router.get("/documents/{doc_id}/content")

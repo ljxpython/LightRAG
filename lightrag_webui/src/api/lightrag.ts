@@ -399,7 +399,7 @@ export const InvalidApiKeyError = 'Invalid API Key'
 export const RequireApiKeError = 'API Key required'
 
 // Axios instance
-const axiosInstance = axios.create({
+export const axiosInstance = axios.create({
   baseURL: backendBaseUrl,
   headers: {
     'Content-Type': 'application/json'
@@ -1038,14 +1038,35 @@ export const insertTexts = async (texts: string[]): Promise<DocActionResponse> =
   return response.data
 }
 
+export type ChunkStrategyOption = 'auto' | 'F' | 'R' | 'V' | 'P'
+
+export type ChunkUploadParams = {
+  chunk_token_size?: number
+  chunk_overlap_token_size?: number
+  drop_references?: boolean
+  breakpoint_threshold_type?: 'percentile' | 'standard_deviation' | 'interquartile' | 'gradient'
+  breakpoint_threshold_amount?: number
+  buffer_size?: number
+}
+
+export type DocumentUploadChunking = {
+  strategy?: ChunkStrategyOption
+  params?: ChunkUploadParams
+}
+
 export const uploadDocument = async (
   file: File,
-  onUploadProgress?: (percentCompleted: number) => void
+  onUploadProgress?: (percentCompleted: number) => void,
+  chunking?: DocumentUploadChunking
 ): Promise<DocActionResponse> => {
   const formData = new FormData()
   formData.append('file', file)
+  formData.append('chunk_strategy', chunking?.strategy ?? 'auto')
+  if (chunking?.params && Object.keys(chunking.params).length > 0) {
+    formData.append('chunk_params', JSON.stringify(chunking.params))
+  }
 
-  const response = await axiosInstance.post('/documents/upload', formData, {
+  const response = await axiosInstance.post('/ops/documents/upload', formData, {
     headers: {
       'Content-Type': 'multipart/form-data'
     },
@@ -1057,6 +1078,19 @@ export const uploadDocument = async (
           onUploadProgress(percentCompleted)
         }
         : undefined
+  })
+  return response.data
+}
+
+export const rechunkDocument = async (
+  docId: string,
+  chunkStrategy: ChunkStrategyOption,
+  chunkParams?: ChunkUploadParams
+): Promise<DocActionResponse> => {
+  const response = await axiosInstance.post('/ops/documents/rechunk', {
+    doc_id: docId,
+    chunk_strategy: chunkStrategy,
+    chunk_params: chunkParams ?? null
   })
   return response.data
 }

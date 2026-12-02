@@ -2,8 +2,9 @@
 
 Features:
 - Strict file_ref validation (MIME, size, sha256, path)
-- Persistent IngestJobTracker (SQLite/thread-safe) with idempotent de-duplication
-- Background candidate sandbox construction (candidates/cand_<uuid>/)
+- Cross-machine upload staging (PUT/GET /internal/knowledge/uploads/{request_id})
+- Persistent IngestJobTracker (SQLite/thread-safe) with idempotent de-duplication & doc_id mapping
+- Background candidate sandbox construction with per-document chunking routing (F/R/V/P)
 - Safe document deletion with graph pruning and CAS atomic activation
 - Project-level stats inspection (documents, entities, relations, chunks, storage, snapshot)
 - Zero-lock POSIX CAS atomic publish on success
@@ -13,26 +14,33 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import hashlib
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import uuid
 from typing import Any, Dict, Optional, Tuple
 
 import networkx as nx
 from lightrag import LightRAG
+from lightrag.constants import FULL_DOCS_FORMAT_PENDING_PARSE
 
+from chunking_routing import (
+    attach_tenant_source_resolver,
+    resolve_upload_chunking_directives,
+)
 from snapshot_manager import SnapshotManager
 from workspace_manager import TenantWorkspaceManager
 
 logger = logging.getLogger("ingest_service")
 
+
 def fast_candidate_link(source_dir: Path, target_dir: Path) -> None:
     """Builds a candidate sandbox using zero-copy OS hardlinks with fallback to shutil.copy2."""
-    import shutil
     target_dir.mkdir(parents=True, exist_ok=True)
     resolved_src = source_dir.resolve()
     if not resolved_src.exists():
@@ -50,9 +58,14 @@ def fast_candidate_link(source_dir: Path, target_dir: Path) -> None:
 MIME_EXT = {
     "text/plain": "txt",
     "text/markdown": "md",
+    "text/csv": "csv",
+    "text/html": "html",
+    "application/json": "json",
     "application/pdf": "pdf",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
     "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+    "application/vnd.ms-excel": "xls",
     "image/png": "png",
     "image/jpeg": "jpg",
 }
@@ -97,7 +110,7 @@ def validate_file_ref(value: Any, max_bytes: int = 50 * 1024**2) -> Dict[str, An
 
 
 class IngestJobTracker:
-    """Persistent SQLite job store for tracking document ingestion tasks."""
+    """Persistent SQLite job & staging store for tracking document ingestion tasks."""
 
     def __init__(self, db_path: Path):
         self.db_path = db_path
@@ -118,6 +131,7 @@ class IngestJobTracker:
                     tenant_id TEXT NOT NULL,
                     project_id TEXT NOT NULL,
                     document_id TEXT NOT NULL,
+                    internal_doc_id TEXT,
                     file_name TEXT NOT NULL,
                     sha256 TEXT NOT NULL,
                     file_ref_json TEXT NOT NULL,
@@ -129,11 +143,115 @@ class IngestJobTracker:
                 )
                 """
             )
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(ingest_jobs)").fetchall()
+            }
+            if "internal_doc_id" not in cols:
+                conn.execute("ALTER TABLE ingest_jobs ADD COLUMN internal_doc_id TEXT")
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_jobs_tenant_proj_sha
                 ON ingest_jobs(tenant_id, project_id, sha256)
                 """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS staged_uploads (
+                    upload_id TEXT PRIMARY KEY,
+                    request_id TEXT NOT NULL,
+                    tenant_id TEXT NOT NULL,
+                    project_id TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    file_name TEXT NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    staged_path TEXT NOT NULL,
+                    receipt_json TEXT,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_staged_tenant_proj_req
+                ON staged_uploads(tenant_id, project_id, request_id)
+                """
+            )
+            conn.commit()
+
+    def save_staged_upload(
+        self,
+        *,
+        upload_id: str,
+        request_id: str,
+        tenant_id: str,
+        project_id: str,
+        file_ref: Dict[str, Any],
+        staged_path: Path,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO staged_uploads (
+                    upload_id, request_id, tenant_id, project_id, sha256,
+                    size_bytes, file_name, mime_type, staged_path, receipt_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                """,
+                (
+                    upload_id,
+                    request_id,
+                    tenant_id,
+                    project_id,
+                    file_ref["sha256"],
+                    file_ref["size_bytes"],
+                    file_ref["file_name"],
+                    file_ref["mime_type"],
+                    str(staged_path),
+                    now,
+                ),
+            )
+            conn.commit()
+
+    def get_staged_upload_by_id(
+        self, tenant_id: str, project_id: str, upload_id: str
+    ) -> Optional[Dict[str, Any]]:
+        with self._get_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM staged_uploads
+                WHERE tenant_id = ? AND project_id = ? AND upload_id = ?
+                LIMIT 1
+                """,
+                (tenant_id, project_id, upload_id),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def get_staged_upload_by_request(
+        self, tenant_id: str, project_id: str, request_id: str
+    ) -> Optional[Dict[str, Any]]:
+        with self._get_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM staged_uploads
+                WHERE tenant_id = ? AND project_id = ? AND request_id = ?
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (tenant_id, project_id, request_id),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def attach_staged_receipt(
+        self, tenant_id: str, project_id: str, upload_id: str, receipt: Dict[str, Any]
+    ) -> None:
+        with self._get_conn() as conn:
+            conn.execute(
+                """
+                UPDATE staged_uploads SET receipt_json = ?
+                WHERE tenant_id = ? AND project_id = ? AND upload_id = ?
+                """,
+                (json.dumps(receipt), tenant_id, project_id, upload_id),
             )
             conn.commit()
 
@@ -174,10 +292,10 @@ class IngestJobTracker:
             conn.execute(
                 """
                 INSERT INTO ingest_jobs (
-                    job_id, tenant_id, project_id, document_id, file_name,
+                    job_id, tenant_id, project_id, document_id, internal_doc_id, file_name,
                     sha256, file_ref_json, status, searchable, error_code,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, NULL, ?, ?)
+                ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 'queued', 0, NULL, ?, ?)
                 """,
                 (
                     job_id,
@@ -226,6 +344,35 @@ class IngestJobTracker:
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
             }
+
+    def update_internal_doc_id(self, job_id: str, internal_doc_id: str) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._get_conn() as conn:
+            conn.execute(
+                """
+                UPDATE ingest_jobs
+                SET internal_doc_id = ?, updated_at = ?
+                WHERE job_id = ?
+                """,
+                (internal_doc_id, now, job_id),
+            )
+            conn.commit()
+
+    def get_doc_mapping(
+        self, tenant_id: str, project_id: str, document_id: str
+    ) -> Optional[Dict[str, Any]]:
+        with self._get_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT document_id, internal_doc_id, file_name
+                FROM ingest_jobs
+                WHERE tenant_id = ? AND project_id = ?
+                  AND (document_id = ? OR internal_doc_id = ?)
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (tenant_id, project_id, document_id, document_id),
+            ).fetchone()
+            return dict(row) if row is not None else None
 
     def update_job_status(
         self,
@@ -291,15 +438,16 @@ class IngestJobTracker:
                 """
                 UPDATE ingest_jobs
                 SET status = 'deleted', searchable = 0, updated_at = ?
-                WHERE tenant_id = ? AND project_id = ? AND document_id = ?
+                WHERE tenant_id = ? AND project_id = ?
+                  AND (document_id = ? OR internal_doc_id = ?)
                 """,
-                (now, tenant_id, project_id, document_id),
+                (now, tenant_id, project_id, document_id, document_id),
             )
             conn.commit()
 
 
 class KnowledgeIngestService:
-    """Coordinates asynchronous document processing, candidate construction, deletion and stats."""
+    """Coordinates cross-machine staging, per-doc chunking ingestion, deletion and stats."""
 
     def __init__(
         self,
@@ -312,22 +460,115 @@ class KnowledgeIngestService:
         self.snap_mgr = SnapshotManager(self.workspace_mgr.storage_root)
         self._worker_tasks: set[asyncio.Task] = set()
 
+    def stage_upload(
+        self,
+        tenant_id: str,
+        project_id: str,
+        request_id: str,
+        file_ref: Dict[str, Any],
+        raw_bytes: bytes,
+    ) -> str:
+        """Validates and stages raw uploaded bytes pushed from remote runtime-service."""
+        validated_ref = validate_file_ref(file_ref)
+        if len(raw_bytes) != validated_ref["size_bytes"]:
+            raise ValueError("staged_size_mismatch")
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if actual_sha != validated_ref["sha256"]:
+            raise ValueError("staged_sha256_mismatch")
+
+        existing = self.tracker.get_staged_upload_by_request(
+            tenant_id, project_id, request_id
+        )
+        if (
+            existing is not None
+            and existing["sha256"] == actual_sha
+            and Path(existing["staged_path"]).is_file()
+        ):
+            return existing["upload_id"]
+
+        upload_id = f"ku_{uuid.uuid4().hex}"
+        project_dir = self.workspace_mgr.get_project_dir(tenant_id, project_id)
+        staged_dir = project_dir / "staged_uploads"
+        staged_dir.mkdir(parents=True, exist_ok=True)
+
+        safe_name = Path(validated_ref["file_name"]).name
+        staged_path = staged_dir / f"{upload_id}_{safe_name}"
+        tmp_path = staged_dir / f".{upload_id}.tmp"
+        tmp_path.write_bytes(raw_bytes)
+        os.replace(tmp_path, staged_path)
+
+        self.tracker.save_staged_upload(
+            upload_id=upload_id,
+            request_id=request_id,
+            tenant_id=tenant_id,
+            project_id=project_id,
+            file_ref=validated_ref,
+            staged_path=staged_path,
+        )
+        return upload_id
+
+    def get_staged_upload(
+        self, tenant_id: str, project_id: str, upload_id: str
+    ) -> Optional[Dict[str, Any]]:
+        return self.tracker.get_staged_upload_by_id(tenant_id, project_id, upload_id)
+
+    def get_staged_receipt(
+        self, tenant_id: str, project_id: str, request_id: str
+    ) -> Optional[Dict[str, Any]]:
+        row = self.tracker.get_staged_upload_by_request(tenant_id, project_id, request_id)
+        if row is None or not row.get("receipt_json"):
+            return None
+        try:
+            receipt = json.loads(row["receipt_json"])
+        except Exception:
+            return None
+        return {"request_id": request_id, "receipt": receipt}
+
     def submit_document(
-        self, tenant_id: str, project_id: str, file_ref: Dict[str, Any]
+        self,
+        tenant_id: str,
+        project_id: str,
+        file_ref: Dict[str, Any],
+        staged_upload_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Submits document upload task and spawns background candidate indexing if new."""
         validated_ref = validate_file_ref(file_ref)
+        staged_path: Optional[Path] = None
+        staged_row: Optional[Dict[str, Any]] = None
+        if staged_upload_id:
+            staged_row = self.tracker.get_staged_upload_by_id(
+                tenant_id, project_id, staged_upload_id
+            )
+            if (
+                staged_row is None
+                or staged_row["sha256"] != validated_ref["sha256"]
+                or not Path(staged_row["staged_path"]).is_file()
+            ):
+                raise ValueError("invalid_upload_id")
+            staged_path = Path(staged_row["staged_path"])
+
         receipt, reused = self.tracker.create_or_reuse_job(
             tenant_id, project_id, validated_ref
         )
+        if staged_row is not None:
+            self.tracker.attach_staged_receipt(
+                tenant_id, project_id, staged_upload_id, receipt
+            )
+
         if not reused:
             task = asyncio.create_task(
                 self._process_document_job(
-                    receipt["job_id"], tenant_id, project_id, validated_ref
+                    receipt["job_id"],
+                    tenant_id,
+                    project_id,
+                    validated_ref,
+                    staged_path=staged_path,
                 )
             )
             self._worker_tasks.add(task)
             task.add_done_callback(self._worker_tasks.discard)
+        elif staged_path is not None and staged_path.exists():
+            staged_path.unlink(missing_ok=True)
         return receipt
 
     def get_job_status(self, job_id: str) -> Optional[Dict[str, Any]]:
@@ -342,41 +583,124 @@ class KnowledgeIngestService:
     ) -> Tuple[list[Dict[str, Any]], int]:
         return self.tracker.list_jobs(tenant_id, project_id, limit=limit, offset=offset)
 
+    async def _resolve_enqueued_internal_doc_id(
+        self, rag: LightRAG, track_id: str, file_name: str
+    ) -> Optional[str]:
+        if hasattr(rag, "doc_status") and rag.doc_status is not None:
+            if hasattr(rag.doc_status, "get_docs_by_track_id"):
+                docs = await rag.doc_status.get_docs_by_track_id(track_id)
+                if docs:
+                    return next(iter(docs.keys()))
+            if hasattr(rag.doc_status, "get_doc_by_file_basename"):
+                from lightrag.parser.routing import canonicalize_parser_hinted_basename
+
+                match = await rag.doc_status.get_doc_by_file_basename(
+                    canonicalize_parser_hinted_basename(file_name)
+                )
+                if match:
+                    return match[0]
+        return None
+
     async def _process_document_job(
         self,
         job_id: str,
         tenant_id: str,
         project_id: str,
         file_ref: Dict[str, Any],
+        staged_path: Optional[Path] = None,
     ) -> None:
         """Executes candidate build pipeline in an isolated directory and activates via CAS."""
         self.tracker.update_job_status(job_id, status="indexing")
+        p_dir = self.workspace_mgr.get_project_dir(tenant_id, project_id)
         cand_id = f"cand_{uuid.uuid4().hex[:12]}"
-        cand_dir = (
-            self.workspace_mgr.get_project_dir(tenant_id, project_id)
-            / "candidates"
-            / cand_id
-        )
+        cand_dir = p_dir / "candidates" / cand_id
         cand_dir.mkdir(parents=True, exist_ok=True)
 
+        candidate_rag: Optional[LightRAG] = None
         try:
             # 1. Base copy from current active dir if exists
             active_dir = self.workspace_mgr.get_active_dir(tenant_id, project_id)
             if active_dir.exists():
                 fast_candidate_link(active_dir, cand_dir)
 
-            # 2. Build / Ingest document into candidate LightRAG
-            from llm_client import create_lightrag_embedding_func, unified_llm_func
+            # 2. Initialize candidate LightRAG with rerank & routing parity
+            from llm_client import (
+                create_lightrag_embedding_func,
+                create_lightrag_rerank_func,
+                unified_llm_func,
+            )
+
             candidate_rag = LightRAG(
                 working_dir=str(cand_dir),
                 llm_model_func=unified_llm_func,
                 embedding_func=create_lightrag_embedding_func(),
+                rerank_model_func=create_lightrag_rerank_func(),
                 addon_params={"language": "简体中文"},
             )
             await candidate_rag.initialize_storages()
 
-            doc_text = f"Document: {file_ref['file_name']}\nSHA256: {file_ref['sha256']}\nContent parsed from platform managed upload."
-            await candidate_rag.ainsert(doc_text)
+            resolved = resolve_upload_chunking_directives(
+                file_ref["file_name"],
+                chunk_strategy="auto",
+                addon_params=getattr(candidate_rag, "addon_params", None),
+                require_external_endpoint=False,
+            )
+
+            if staged_path is not None and staged_path.is_file():
+                # Real cross-machine bytes: persist asset under tenant managed_assets and parse via pending_parse
+                managed_dir = p_dir / "managed_assets"
+                managed_dir.mkdir(parents=True, exist_ok=True)
+                safe_name = Path(file_ref["file_name"]).name
+                managed_file = managed_dir / safe_name
+                shutil.copy2(staged_path, managed_file)
+                attach_tenant_source_resolver(candidate_rag, [managed_dir, cand_dir])
+
+                track_id = f"mcp_{uuid.uuid4().hex[:12]}"
+                await candidate_rag.apipeline_enqueue_documents(
+                    "",
+                    file_paths=str(managed_file),
+                    track_id=track_id,
+                    docs_format=FULL_DOCS_FORMAT_PENDING_PARSE,
+                    parse_engine=resolved.parse_engine,
+                    process_options=resolved.process_options,
+                    chunk_options=resolved.chunk_options,
+                )
+                await candidate_rag.apipeline_process_enqueue_documents()
+
+                internal_id = await self._resolve_enqueued_internal_doc_id(
+                    candidate_rag, track_id, safe_name
+                )
+                if internal_id:
+                    self.tracker.update_internal_doc_id(job_id, internal_id)
+                    if hasattr(candidate_rag.doc_status, "get_docs_by_ids"):
+                        found = await candidate_rag.doc_status.get_docs_by_ids([internal_id])
+                        if found and internal_id in found:
+                            st = str(found[internal_id].get("status", "")).lower()
+                            if st == "failed":
+                                err_msg = found[internal_id].get("error_msg") or "pipeline failed"
+                                raise RuntimeError(f"Document processing failed: {err_msg}")
+
+                staged_path.unlink(missing_ok=True)
+            else:
+                # Metadata-only fallback (e.g. unit/contract tests without staged bytes)
+                doc_id = f"kd_{file_ref['sha256'][:32]}"
+                doc_text = (
+                    f"Document: {file_ref['file_name']}\n"
+                    f"SHA256: {file_ref['sha256']}\n"
+                    "Content parsed from platform managed upload."
+                )
+                await candidate_rag.apipeline_enqueue_documents(
+                    doc_text,
+                    ids=[doc_id],
+                    file_paths=file_ref["file_name"],
+                    process_options=resolved.process_options,
+                    chunk_options=resolved.chunk_options,
+                )
+                await candidate_rag.apipeline_process_enqueue_documents()
+                self.tracker.update_internal_doc_id(job_id, doc_id)
+
+            await candidate_rag.finalize_storages()
+            candidate_rag = None
 
             # 3. Publish candidate via atomic POSIX CAS
             next_rev = await self.workspace_mgr.atomic_publish_candidate(
@@ -385,16 +709,20 @@ class KnowledgeIngestService:
             rev_name = f"rev_{next_rev}"
             self.snap_mgr.seal_snapshot(tenant_id, project_id, rev_name)
             logger.info(
-                f"Successfully ingested {file_ref['file_name']} into {rev_name}"
+                f"Successfully ingested {file_ref['file_name']} ({resolved.process_options}) into {rev_name}"
             )
             self.tracker.update_job_status(job_id, status="ready", searchable=True)
 
         except Exception as e:
             logger.error(f"Ingest job {job_id} failed: {e}", exc_info=True)
+            if candidate_rag is not None:
+                try:
+                    await candidate_rag.finalize_storages()
+                except Exception:
+                    pass
             self.tracker.update_job_status(
                 job_id, status="failed", error_code="knowledge_processing_failed"
             )
-            import shutil
             shutil.rmtree(cand_dir, ignore_errors=True)
 
     async def delete_document(
@@ -406,15 +734,28 @@ class KnowledgeIngestService:
         if not active_dir.exists():
             raise FileNotFoundError("Active revision not found")
 
-        # 1. Check & remove physical file from managed_assets if matching document_id
+        mapping = self.tracker.get_doc_mapping(tenant_id, project_id, document_id)
+        target_ids = [document_id]
+        mapped_filename = None
+        if mapping:
+            if mapping.get("internal_doc_id") and mapping["internal_doc_id"] not in target_ids:
+                target_ids.append(mapping["internal_doc_id"])
+            if mapping.get("document_id") and mapping["document_id"] not in target_ids:
+                target_ids.append(mapping["document_id"])
+            mapped_filename = mapping.get("file_name")
+
+        # 1. Check & remove physical file from managed_assets if matching
         managed_dir = p_dir / "managed_assets"
         removed_file = None
         if managed_dir.exists():
             for f in managed_dir.iterdir():
                 if f.is_file():
-                    # Match by generated document_id or partial sha
                     derived_id = f"kd_{uuid.uuid5(uuid.NAMESPACE_DNS, f.name).hex[:32]}"
-                    if derived_id == document_id or document_id in f.name:
+                    if (
+                        derived_id in target_ids
+                        or any(tid in f.name for tid in target_ids)
+                        or (mapped_filename and f.name == Path(mapped_filename).name)
+                    ):
                         removed_file = f.name
                         f.unlink()
                         break
@@ -427,20 +768,28 @@ class KnowledgeIngestService:
         fast_candidate_link(active_dir, cand_dir)
 
         # 3. Prune from LightRAG storage in sandbox
-        from llm_client import create_lightrag_embedding_func, unified_llm_func
+        from llm_client import (
+            create_lightrag_embedding_func,
+            create_lightrag_rerank_func,
+            unified_llm_func,
+        )
+
         candidate_rag = LightRAG(
             working_dir=str(cand_dir),
             llm_model_func=unified_llm_func,
             embedding_func=create_lightrag_embedding_func(),
+            rerank_model_func=create_lightrag_rerank_func(),
             addon_params={"language": "简体中文"},
         )
         await candidate_rag.initialize_storages()
 
-        try:
-            # Call LightRAG 1.5.8 native adelete_by_doc_id
-            await candidate_rag.adelete_by_doc_id(document_id)
-        except Exception as e:
-            logger.warning(f"LightRAG internal delete for {document_id}: {e}")
+        for tid in target_ids:
+            try:
+                await candidate_rag.adelete_by_doc_id(tid)
+            except Exception as e:
+                logger.warning(f"LightRAG internal delete for {tid}: {e}")
+
+        await candidate_rag.finalize_storages()
 
         # 4. Atomically publish pruned revision
         next_rev = await self.workspace_mgr.atomic_publish_candidate(
