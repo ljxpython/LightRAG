@@ -127,6 +127,8 @@ const METRIC_LABELS: Record<string, string> = {
   answer_relevancy: '回答相关性 (Relevancy)',
   contextual_recall: '检索召回率 (Recall)',
   contextual_precision: '检索精确率 (Precision)',
+  refusal_assertion: '拒答防幻觉 (Refusal)',
+  counterfactual_assertion: '反事实抵抗力 (Counterfactual)',
   counterfactual: '反事实抵抗力 (Counterfactual)'
 }
 
@@ -157,17 +159,31 @@ export const EvaluationComparisonModal: React.FC<Props> = ({
   const runSelectOptions = useMemo(() => {
     const opts: Array<{ value: string; label: string; scoreText: string }> = []
     availableRuns.forEach((r) => {
-      const modes = r.modes && r.modes.length > 0 ? r.modes : ['mix']
-      modes.forEach((m: string) => {
-        const sc = typeof r.overall_score === 'number'
-          ? (r.overall_score > 1 ? r.overall_score : r.overall_score * 100).toFixed(1)
-          : '--'
-        opts.push({
-          value: `${r.task_id}::${m}`,
-          label: `打擂 #${r.task_id.slice(-8)} (${m}) - ${r.dataset_name || '题库'} [${sc}分]`,
-          scoreText: `${sc}分`
+      const mbList = r.metrics_summary?.mode_breakdown
+      if (Array.isArray(mbList) && mbList.length > 0) {
+        mbList.forEach((mb: any) => {
+          const key = mb.variant_key || mb.mode
+          const rawSc = typeof mb.overall_score === 'number' ? mb.overall_score : r.overall_score
+          const sc = typeof rawSc === 'number' ? (rawSc > 1 ? rawSc : rawSc * 100).toFixed(1) : '--'
+          opts.push({
+            value: `${r.task_id}::${key}`,
+            label: `打擂 #${r.task_id.slice(-8)} (${key}) - ${r.dataset_name || '题库'} [${sc}分]`,
+            scoreText: `${sc}分`
+          })
         })
-      })
+      } else {
+        const modes = r.modes && r.modes.length > 0 ? r.modes : ['mix']
+        modes.forEach((m: string) => {
+          const sc = typeof r.overall_score === 'number'
+            ? (r.overall_score > 1 ? r.overall_score : r.overall_score * 100).toFixed(1)
+            : '--'
+          opts.push({
+            value: `${r.task_id}::${m}`,
+            label: `打擂 #${r.task_id.slice(-8)} (${m}) - ${r.dataset_name || '题库'} [${sc}分]`,
+            scoreText: `${sc}分`
+          })
+        })
+      }
     })
     return opts
   }, [availableRuns])
@@ -250,7 +266,12 @@ export const EvaluationComparisonModal: React.FC<Props> = ({
   // 五维雷达图 SVG 渲染计算 (半径 R=90, 中心 130, 130)
   const renderRadarChart = () => {
     if (!data?.macro_summary?.metrics) return null
-    const metricsOrder = ['faithfulness', 'answer_relevancy', 'contextual_recall', 'contextual_precision', 'counterfactual']
+    const assertionAxis = data.macro_summary.metrics.counterfactual_assertion
+      ? 'counterfactual_assertion'
+      : data.macro_summary.metrics.refusal_assertion
+        ? 'refusal_assertion'
+        : 'counterfactual'
+    const metricsOrder = ['faithfulness', 'answer_relevancy', 'contextual_recall', 'contextual_precision', assertionAxis]
     const center = 130
     const maxR = 90
     const totalAxes = metricsOrder.length
@@ -323,7 +344,7 @@ export const EvaluationComparisonModal: React.FC<Props> = ({
             const labelR = maxR + 22
             const x = center + labelR * Math.cos(angle)
             const y = center + labelR * Math.sin(angle)
-            const shortName = k === 'faithfulness' ? '忠实度' : k === 'answer_relevancy' ? '相关性' : k === 'contextual_recall' ? '召回率' : k === 'contextual_precision' ? '精确率' : '反事实'
+            const shortName = k === 'faithfulness' ? '忠实度' : k === 'answer_relevancy' ? '相关性' : k === 'contextual_recall' ? '召回率' : k === 'contextual_precision' ? '精确率' : k === 'refusal_assertion' ? '拒答力' : '反事实'
             return (
               <text
                 key={i}

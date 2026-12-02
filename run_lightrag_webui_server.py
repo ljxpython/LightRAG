@@ -298,10 +298,24 @@ async def eval_studio_console():
     return HTMLResponse(render_eval_studio_html())
 
 
+def _resolve_mlflow_base_and_exp_id(result_url: Optional[str] = None, fallback_exp_id: Optional[str] = None) -> Tuple[str, str]:
+    """Resolves MLflow tracking base URI and experiment ID consistently."""
+    mlflow_host = (os.getenv("MLFLOW_TRACKING_URI") or "http://49.233.222.54:9128").split("#")[0].rstrip("/")
+    exp_id = str(fallback_exp_id or "").strip()
+    if not exp_id and result_url:
+        m = re.search(r"/experiments/(\d+)", str(result_url))
+        if m:
+            exp_id = m.group(1)
+    if not exp_id:
+        exp_id = os.getenv("MLFLOW_EXPERIMENT_ID", "9").strip() or "9"
+    return mlflow_host, exp_id
+
+
 @app.get("/evalflow", response_class=HTMLResponse)
 async def evalflow_embedded_console():
     """Embedded EvalFlow MLflow Evaluation Platform Dashboard."""
-    mlflow_url = os.getenv("MLFLOW_TRACKING_URI", "http://49.233.222.54:9128/#/experiments/11")
+    mlflow_host, exp_id = _resolve_mlflow_base_and_exp_id()
+    mlflow_url = f"{mlflow_host}/#/experiments/{exp_id}"
     return HTMLResponse(f"""<!DOCTYPE html>
 <html>
 <head>
@@ -350,6 +364,7 @@ class WorkspaceCreateRequest(BaseModel):
 class DatasetUpdateRequest(BaseModel):
     corpus_manifest: Optional[Dict[str, Any]] = None
     cases: List[Dict[str, Any]] = []
+    test_cases: Optional[List[Dict[str, Any]]] = None
 
 
 class DatasetGenerateRequest(BaseModel):
@@ -364,6 +379,21 @@ class DatasetGenerateRequest(BaseModel):
     dataset_name: Optional[str] = None
 
 
+class EvalQueryRequest(BaseModel):
+    query: str
+    mode: str = "mix"
+    project_id: Optional[str] = None
+    tenant_id: Optional[str] = None
+    top_k: Optional[int] = None
+    chunk_top_k: Optional[int] = None
+    enable_rerank: Optional[bool] = None
+    user_prompt: Optional[str] = None
+    max_total_tokens: Optional[int] = None
+    response_type: Optional[str] = "Multiple Paragraphs"
+    hl_keywords: Optional[List[str]] = None
+    ll_keywords: Optional[List[str]] = None
+
+
 class MatrixRunRequest(BaseModel):
     project_id: Optional[str] = None
     dataset: Optional[str] = None
@@ -373,6 +403,8 @@ class MatrixRunRequest(BaseModel):
     top_k: int = 40
     chunk_top_k: Optional[int] = None
     enable_rerank: Optional[bool] = None
+    matrix_chunk_top_k: Optional[List[int]] = None
+    matrix_rerank: Optional[List[bool]] = None
     user_prompt: Optional[str] = None
     max_total_tokens: Optional[int] = None
     limit: Optional[int] = None
@@ -1662,15 +1694,16 @@ async def update_evaluation_dataset(dataset_name: str, payload: DatasetUpdateReq
                 current_data = json.load(f)
 
         manifest = payload.corpus_manifest or current_data.get("corpus_manifest", {})
-        cases = payload.cases
+        cases = payload.cases if payload.cases else (payload.test_cases or [])
         # Re-index test_number
         for idx, item in enumerate(cases):
             item["test_number"] = idx + 1
 
-        to_save = {
-            "corpus_manifest": manifest,
-            "cases": cases,
-        }
+        to_save = dict(current_data)
+        to_save.pop("cases", None)
+        to_save["corpus_manifest"] = manifest
+        to_save["test_cases"] = cases
+        to_save["total_cases"] = len(cases)
         with open(p, "w", encoding="utf-8") as f:
             json.dump(to_save, f, ensure_ascii=False, indent=2)
 
@@ -1770,6 +1803,11 @@ async def list_evaluation_runs(
             "dataset_name": (rt.get("params") or {}).get("dataset") or (db_item["dataset_name"] if db_item else "testset.json"),
             "modes": (rt.get("params") or {}).get("matrix_mode") or (db_item["modes"] if db_item else ["mix"]),
             "top_k": (rt.get("params") or {}).get("top_k") or (db_item["top_k"] if db_item else 40),
+            "chunk_top_k": (rt.get("params") or {}).get("chunk_top_k") if (rt.get("params") or {}).get("chunk_top_k") is not None else (db_item.get("chunk_top_k") if db_item else None),
+            "enable_rerank": (rt.get("params") or {}).get("enable_rerank") if "enable_rerank" in (rt.get("params") or {}) else (db_item.get("enable_rerank") if db_item else None),
+            "user_prompt": (rt.get("params") or {}).get("user_prompt") or (db_item.get("user_prompt") if db_item else None),
+            "max_total_tokens": (rt.get("params") or {}).get("max_total_tokens") if (rt.get("params") or {}).get("max_total_tokens") is not None else (db_item.get("max_total_tokens") if db_item else None),
+            "params": rt.get("params") or (db_item.get("params") if db_item else {}),
             "limit_count": (rt.get("params") or {}).get("limit") or (db_item["limit_count"] if db_item else None),
             "status": rt.get("status", "running"),
             "progress": rt.get("progress", 10),
@@ -1822,8 +1860,7 @@ async def list_evaluation_runs(
 
         # 彻底将无意义的 compare-runs 对比页替换为运行详情页或跟踪页
         runs_list = r.get("runs") or []
-        mlflow_host = (os.getenv("MLFLOW_TRACKING_URI") or "http://49.233.222.54:9128").rstrip("/")
-        exp_id = "9"
+        mlflow_host, exp_id = _resolve_mlflow_base_and_exp_id(r.get("result_url"))
         if r.get("result_url") and "compare-runs" in r["result_url"]:
             if runs_list:
                 r["result_url"] = f"{mlflow_host}/#/experiments/{exp_id}/runs/{runs_list[-1]}"
@@ -1839,34 +1876,66 @@ async def list_evaluation_runs(
     return merged_results
 
 
-def _ensure_eval_mode_breakdown(base: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Auto-repairs and reconstructs mode_breakdown for multi-mode matrix evaluation runs."""
-    modes = base.get("modes") or []
-    if len(modes) <= 1:
-        return []
+def _safe_resolve_result_file(res_dir: Path, rel_name: Optional[str]) -> Optional[Path]:
+    """Resolves a report filename (including task-isolated subdirs) safely within res_dir."""
+    if not rel_name:
+        return None
+    try:
+        base_resolved = res_dir.resolve()
+        cand = (res_dir / rel_name).resolve()
+        if cand != base_resolved and base_resolved in cand.parents and cand.is_file():
+            return cand
+        fallback = (res_dir / Path(rel_name).name).resolve()
+        if base_resolved in fallback.parents and fallback.is_file():
+            return fallback
+    except Exception:
+        return None
+    return None
 
+
+def _ensure_eval_mode_breakdown(base: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Auto-repairs and reconstructs mode_breakdown for matrix evaluation runs without cross-task leakage."""
+    modes = base.get("modes") or []
     msum = base.get("metrics_summary")
-    if isinstance(msum, dict) and msum.get("mode_breakdown") and len(msum["mode_breakdown"]) >= len(modes):
+    if isinstance(msum, dict) and msum.get("mode_breakdown"):
         return msum["mode_breakdown"]
 
     res_dir = repo_root / "evaluation" / "results"
     if not res_dir.exists():
         return []
 
-    all_reports = sorted(res_dir.glob("deepeval_report_*.json"), key=lambda p: p.stat().st_mtime)
-    matched_files = []
-    rf = base.get("report_file")
-    if rf and (res_dir / Path(rf).name).exists():
-        rf_path = res_dir / Path(rf).name
-        try:
-            idx = all_reports.index(rf_path)
-            start_idx = max(0, idx - len(modes) + 1)
-            matched_files = all_reports[start_idx : idx + 1]
-        except ValueError:
-            matched_files = [rf_path]
-
-    if len(matched_files) < len(modes):
-        matched_files = all_reports[-len(modes):] if len(all_reports) >= len(modes) else all_reports
+    task_id = str(base.get("task_id") or "").strip()
+    task_dir = (res_dir / Path(task_id).name) if task_id else None
+    if task_dir and task_dir.is_dir():
+        summaries = sorted(task_dir.glob("deepeval_matrix_summary_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for sp in summaries:
+            try:
+                mat_data = json.loads(sp.read_text(encoding="utf-8"))
+                mr = mat_data.get("mode_results") or []
+                if mr:
+                    if not isinstance(base.get("metrics_summary"), dict):
+                        base["metrics_summary"] = {}
+                    base["metrics_summary"]["mode_breakdown"] = mr
+                    return mr
+            except Exception:
+                pass
+        matched_files = sorted(task_dir.glob("deepeval_report_*.json"), key=lambda p: p.stat().st_mtime)
+    else:
+        if len(modes) <= 1:
+            return []
+        all_reports = sorted(res_dir.glob("deepeval_report_*.json"), key=lambda p: p.stat().st_mtime)
+        matched_files = []
+        rf = base.get("report_file")
+        rf_path = _safe_resolve_result_file(res_dir, rf)
+        if rf_path:
+            try:
+                idx = all_reports.index(rf_path)
+                start_idx = max(0, idx - len(modes) + 1)
+                matched_files = all_reports[start_idx : idx + 1]
+            except ValueError:
+                matched_files = [rf_path]
+        if len(matched_files) < len(modes):
+            matched_files = all_reports[-len(modes):] if len(all_reports) >= len(modes) else all_reports
 
     breakdown = []
     for i, m in enumerate(modes):
@@ -1908,7 +1977,7 @@ def _ensure_eval_mode_breakdown(base: Dict[str, Any]) -> List[Dict[str, Any]]:
                     "pass_rate": pr,
                     "metrics": metrics_res,
                     "timing": timing_res,
-                    "report_file": f.name,
+                    "report_file": str(f.relative_to(res_dir)),
                     "run_id": run_id,
                 })
         except Exception as e:
@@ -1923,8 +1992,7 @@ def _ensure_eval_mode_breakdown(base: Dict[str, Any]) -> List[Dict[str, Any]]:
         # 彻底将无意义的 compare-runs 对比页替换为运行详情页或跟踪页
         fixed_url = base.get("result_url")
         runs_list = base.get("runs") or []
-        mlflow_host = (os.getenv("MLFLOW_TRACKING_URI") or "http://49.233.222.54:9128").rstrip("/")
-        exp_id = "9"
+        mlflow_host, exp_id = _resolve_mlflow_base_and_exp_id(fixed_url)
         if fixed_url and "compare-runs" in fixed_url:
             if runs_list:
                 fixed_url = f"{mlflow_host}/#/experiments/{exp_id}/runs/{runs_list[-1]}"
@@ -1965,6 +2033,10 @@ async def get_evaluation_run_detail(task_id: str, mode: Optional[str] = None):
         "dataset_name": (mem_task.get("params") or {}).get("dataset", "testset.json"),
         "modes": (mem_task.get("params") or {}).get("matrix_mode", ["mix"]),
         "top_k": (mem_task.get("params") or {}).get("top_k", 40),
+        "chunk_top_k": (mem_task.get("params") or {}).get("chunk_top_k"),
+        "enable_rerank": (mem_task.get("params") or {}).get("enable_rerank"),
+        "user_prompt": (mem_task.get("params") or {}).get("user_prompt"),
+        "max_total_tokens": (mem_task.get("params") or {}).get("max_total_tokens"),
         "limit_count": (mem_task.get("params") or {}).get("limit"),
         "status": mem_task.get("status", "running"),
         "progress": mem_task.get("progress", 0),
@@ -1994,20 +2066,26 @@ async def get_evaluation_run_detail(task_id: str, mode: Optional[str] = None):
     # 3. 定位该模式专属报告文件
     report_name = None
     target_mb = None
-    for mb in (base.get("metrics_summary") or {}).get("mode_breakdown", []):
-        if mb.get("mode") == target_mode:
-            target_mb = mb
-            report_name = mb.get("report_file")
-            break
+    breakdown_list = (base.get("metrics_summary") or {}).get("mode_breakdown", [])
+    if mode:
+        for mb in breakdown_list:
+            if mb.get("variant_key") == mode or mb.get("mode") == mode:
+                target_mb = mb
+                report_name = mb.get("report_file")
+                target_mode = mb.get("mode") or target_mode
+                base["current_mode"] = mb.get("variant_key") or target_mode
+                break
+    elif breakdown_list:
+        target_mb = breakdown_list[0]
+        report_name = target_mb.get("report_file")
+        base["current_mode"] = target_mb.get("variant_key") or target_mode
 
     if not report_name:
         report_name = base.get("report_file")
 
     res_dir = repo_root / "evaluation" / "results"
-    target_report = None
-    if report_name and (res_dir / Path(report_name).name).exists():
-        target_report = res_dir / Path(report_name).name
-    else:
+    target_report = _safe_resolve_result_file(res_dir, report_name)
+    if not target_report:
         matched_name = _find_matching_report_file(base.get("created_at"), base.get("completed_at"))
         if matched_name and (res_dir / matched_name).exists():
             target_report = res_dir / matched_name
@@ -2029,8 +2107,8 @@ async def get_evaluation_run_detail(task_id: str, mode: Optional[str] = None):
 
                     # 若用例含 trace_id 但缺少 trace_url，做自愈构建
                     if c.get("trace_id") and not c.get("trace_url"):
-                        mlflow_host = (os.getenv("MLFLOW_TRACKING_URI") or "http://49.233.222.54:9128").rstrip("/")
-                        c["trace_url"] = f"{mlflow_host}/#/experiments/11/traces/{c['trace_id']}"
+                        mlflow_host, exp_id = _resolve_mlflow_base_and_exp_id(base.get("result_url"))
+                        c["trace_url"] = f"{mlflow_host}/#/experiments/{exp_id}/traces/{c['trace_id']}"
                 cases = raw_cases
 
                 # 若选中特定子模式，使用子模式得分覆盖当前展示
@@ -2074,7 +2152,8 @@ async def get_evaluation_run_detail(task_id: str, mode: Optional[str] = None):
         except Exception as e:
             logger.warning(f"Failed to read report file {target_report}: {e}")
 
-    base["traces_url"] = "http://49.233.222.54:9128/#/experiments/9/traces"
+    mlflow_host, exp_id = _resolve_mlflow_base_and_exp_id(base.get("result_url"))
+    base["traces_url"] = f"{mlflow_host}/#/experiments/{exp_id}/traces"
     base["cases"] = cases
     return base
 
@@ -2110,11 +2189,35 @@ async def compare_evaluation_runs(req: EvaluationCompareRequest):
     base_metrics = base_detail.get("metrics_summary") or {}
     comp_metrics = comp_detail.get("metrics_summary") or {}
 
-    metric_keys = ["faithfulness", "answer_relevancy", "contextual_recall", "contextual_precision", "counterfactual"]
+    base_cases = base_detail.get("cases") or []
+    comp_cases = comp_detail.get("cases") or []
+
+    def _resolve_metric_avg(metrics_dict: Dict[str, Any], cases_list: List[Dict[str, Any]], key: str) -> Optional[float]:
+        if metrics_dict.get(key) is not None:
+            return float(metrics_dict[key])
+        vals = [
+            float((c.get("scores") or {}).get(key))
+            for c in cases_list
+            if isinstance((c.get("scores") or {}).get(key), (int, float))
+        ]
+        return round(sum(vals) / len(vals), 4) if vals else None
+
+    metric_keys = [
+        "faithfulness",
+        "answer_relevancy",
+        "contextual_recall",
+        "contextual_precision",
+        "refusal_assertion",
+        "counterfactual_assertion",
+    ]
     metrics_comparison = {}
     for mk in metric_keys:
-        bv = float(base_metrics.get(mk) or 0.0)
-        cv = float(comp_metrics.get(mk) or 0.0)
+        b_opt = _resolve_metric_avg(base_metrics, base_cases, mk)
+        c_opt = _resolve_metric_avg(comp_metrics, comp_cases, mk)
+        if mk in ("refusal_assertion", "counterfactual_assertion") and b_opt is None and c_opt is None:
+            continue
+        bv = b_opt or 0.0
+        cv = c_opt or 0.0
         delta = round(cv - bv, 4)
         pct_delta = round((delta / bv * 100) if bv > 0 else 0.0, 1)
         metrics_comparison[mk] = {
@@ -2133,12 +2236,9 @@ async def compare_evaluation_runs(req: EvaluationCompareRequest):
     comp_timing = comp_metrics.get("timing") or {}
 
     # 用例对撞 (Case-level Diff)
-    base_cases = base_detail.get("cases") or []
-    comp_cases = comp_detail.get("cases") or []
-
     comp_case_map = {}
     for c in comp_cases:
-        q = (c.get("query") or "").strip()
+        q = (c.get("question") or c.get("query") or "").strip()
         if q:
             comp_case_map[q] = c
 
@@ -2514,10 +2614,15 @@ async def _run_matrix_evaluation_bg(task_id: str, req: MatrixRunRequest):
         "--matrix-mode", modes_str,
         "--matrix-top-k", str(req.top_k),
         "--concurrency", str(concurrency_val),
+        "--task-id", task_id,
     ]
-    if req.chunk_top_k is not None and req.chunk_top_k > 0:
+    if req.matrix_chunk_top_k:
+        cmd.extend(["--matrix-chunk-top-k", ",".join(str(x) for x in req.matrix_chunk_top_k if x > 0)])
+    elif req.chunk_top_k is not None and req.chunk_top_k > 0:
         cmd.extend(["--chunk-top-k", str(req.chunk_top_k)])
-    if req.enable_rerank is True:
+    if req.matrix_rerank:
+        cmd.extend(["--matrix-rerank", ",".join("true" if x else "false" for x in req.matrix_rerank)])
+    elif req.enable_rerank is True:
         cmd.append("--enable-rerank")
     elif req.enable_rerank is False:
         cmd.append("--no-rerank")
@@ -2557,10 +2662,14 @@ async def _run_matrix_evaluation_bg(task_id: str, req: MatrixRunRequest):
                 if pm:
                     eval_task_mgr.update_task(task_id, progress=int(pm.group(1)))
 
-                # 动态提取报告文件路径
-                m_rep = re.search(r"deepeval_report_\d+_\d+\.json", text)
-                if m_rep:
-                    captured_report = m_rep.group(0)
+                # 动态提取报告文件路径（优先结构化 [REPORT_FILE] 含 task_id 子目录，不被裸文件名覆盖）
+                m_rf = re.search(r"\[REPORT_FILE\]\s+file=(\S+)", text)
+                if m_rf:
+                    captured_report = m_rf.group(1).strip()
+                elif not captured_report or "/" not in captured_report:
+                    m_rep = re.search(r"deepeval_report_\d+_\d+\.json", text)
+                    if m_rep:
+                        captured_report = m_rep.group(0)
 
                 # 动态提取多模式矩阵汇总文件路径
                 m_mat = re.search(r"\[MATRIX_SUMMARY\]\s+file=(\S+)", text)
@@ -2589,8 +2698,7 @@ async def _run_matrix_evaluation_bg(task_id: str, req: MatrixRunRequest):
         if curr_t and curr_t.get("status") == "aborted":
             eval_task_mgr.append_log(task_id, f"🛑 任务已确认中止退出 (exit code: {proc.returncode})")
         elif proc.returncode == 0:
-            mlflow_host = os.getenv("MLFLOW_TRACKING_URI", "http://49.233.222.54:9128").rstrip("/")
-            active_exp = captured_exp_id or "9"
+            mlflow_host, active_exp = _resolve_mlflow_base_and_exp_id(fallback_exp_id=captured_exp_id)
             # 优先直达该次打擂运行详情页（Run Detail），绝不跳转冷冰冰的 compare-runs 对比页
             if captured_runs:
                 compare_url = f"{mlflow_host}/#/experiments/{active_exp}/runs/{captured_runs[-1]}"
@@ -2601,17 +2709,18 @@ async def _run_matrix_evaluation_bg(task_id: str, req: MatrixRunRequest):
             overall_score = None
             pass_rate = None
             metrics_summary = None
+            res_dir = repo_root / "evaluation" / "results"
             report_filename = captured_report
             if not report_filename:
-                res_dir = repo_root / "evaluation" / "results"
-                if res_dir.exists():
-                    all_jsons = sorted(res_dir.glob("deepeval_report_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+                task_res_dir = res_dir / Path(task_id).name
+                if task_res_dir.is_dir():
+                    all_jsons = sorted(task_res_dir.glob("deepeval_report_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
                     if all_jsons:
-                        report_filename = all_jsons[0].name
+                        report_filename = f"{Path(task_id).name}/{all_jsons[0].name}"
 
             if report_filename:
-                target_json = repo_root / "evaluation" / "results" / report_filename
-                if target_json.exists():
+                target_json = _safe_resolve_result_file(res_dir, report_filename)
+                if target_json and target_json.exists():
                     try:
                         report_data = json.loads(target_json.read_text(encoding="utf-8"))
                         if isinstance(report_data, list) and len(report_data) > 0:
@@ -2647,8 +2756,8 @@ async def _run_matrix_evaluation_bg(task_id: str, req: MatrixRunRequest):
 
             # 解析多模式矩阵打擂汇总报告 (Matrix Summary Protocol)
             if captured_matrix_summary:
-                target_mat = repo_root / "evaluation" / "results" / captured_matrix_summary
-                if target_mat.exists():
+                target_mat = _safe_resolve_result_file(res_dir, captured_matrix_summary)
+                if target_mat and target_mat.exists():
                     try:
                         mat_data = json.loads(target_mat.read_text(encoding="utf-8"))
                         mode_breakdown = mat_data.get("mode_results", [])
@@ -2659,8 +2768,9 @@ async def _run_matrix_evaluation_bg(task_id: str, req: MatrixRunRequest):
                     except Exception as e:
                         logger.warning(f"Failed to parse matrix summary {target_mat}: {e}")
 
-            # 兜底：若多模式打擂且 mode_breakdown 尚未就绪，自动通过 _ensure_eval_mode_breakdown 聚合补齐
-            if len(modes_list) > 1 and (metrics_summary is None or "mode_breakdown" not in metrics_summary):
+            # 兜底：若多模式/多维打擂且 mode_breakdown 尚未就绪，自动通过 _ensure_eval_mode_breakdown 聚合补齐
+            is_multi_dim = len(modes_list) > 1 or bool(req.matrix_chunk_top_k and len(req.matrix_chunk_top_k) > 1) or bool(req.matrix_rerank and len(req.matrix_rerank) > 1)
+            if is_multi_dim and (metrics_summary is None or "mode_breakdown" not in metrics_summary):
                 temp_base = {
                     "task_id": task_id,
                     "modes": modes_list,
@@ -2674,6 +2784,20 @@ async def _run_matrix_evaluation_bg(task_id: str, req: MatrixRunRequest):
                     if metrics_summary is None:
                         metrics_summary = {}
                     metrics_summary["mode_breakdown"] = mb
+
+            # 多维打擂总览字段回填（确保折叠态卡片也能展示综合分与通过率）
+            mb_final = (metrics_summary or {}).get("mode_breakdown") or []
+            if mb_final:
+                if overall_score is None:
+                    mb_scores = [float(x["overall_score"]) for x in mb_final if x.get("overall_score") is not None]
+                    if mb_scores:
+                        overall_score = round(sum(mb_scores) / len(mb_scores), 4)
+                if pass_rate is None:
+                    mb_passes = [float(x["pass_rate"]) for x in mb_final if x.get("pass_rate") is not None]
+                    if mb_passes:
+                        pass_rate = round(sum(mb_passes) / len(mb_passes), 4)
+                if not report_filename or not _safe_resolve_result_file(res_dir, report_filename):
+                    report_filename = mb_final[-1].get("report_file") or report_filename
 
             eval_task_mgr.update_task(
                 task_id,
@@ -2712,9 +2836,111 @@ async def _run_matrix_evaluation_bg(task_id: str, req: MatrixRunRequest):
         eval_task_mgr.append_log(task_id, f"❌ 打擂异常: {ex}")
 
 
+@ops_router.post("/evaluation/query")
+async def evaluation_ordered_query(req: EvalQueryRequest):
+    """Evaluation-dedicated query endpoint returning answer and ordered post-rerank chunks."""
+    from lightrag import QueryParam
+
+    if not req.query or not req.query.strip():
+        raise HTTPException(status_code=422, detail="query must not be empty")
+
+    ctx_tenant, ctx_project = current_workspace_ctx.get()
+    tenant_id = (req.tenant_id or ctx_tenant or "__default").strip()
+    project_id = (req.project_id or ctx_project or "11111111-1111-4111-8111-111111111111").strip()
+
+    rag = await dynamic_rag_proxy.ensure_instance(tenant_id, project_id)
+
+    param_kwargs: Dict[str, Any] = {
+        "mode": req.mode or "mix",
+        "response_type": req.response_type or "Multiple Paragraphs",
+        "include_references": True,
+        "stream": False,
+    }
+    if req.top_k is not None:
+        param_kwargs["top_k"] = req.top_k
+    if req.chunk_top_k is not None:
+        param_kwargs["chunk_top_k"] = req.chunk_top_k
+    if req.enable_rerank is not None:
+        param_kwargs["enable_rerank"] = req.enable_rerank
+    if req.user_prompt is not None:
+        param_kwargs["user_prompt"] = req.user_prompt
+    if req.max_total_tokens is not None:
+        param_kwargs["max_total_tokens"] = req.max_total_tokens
+    if req.hl_keywords:
+        param_kwargs["hl_keywords"] = req.hl_keywords
+    if req.ll_keywords:
+        param_kwargs["ll_keywords"] = req.ll_keywords
+
+    param = QueryParam(**param_kwargs)
+
+    try:
+        result = await rag.aquery_llm(req.query, param=param)
+    except ValueError as ve:
+        raise HTTPException(status_code=422, detail=str(ve))
+    except Exception as ex:
+        logger.error(f"Evaluation query failed for {tenant_id}:{project_id}: {ex}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(ex))
+
+    llm_response = result.get("llm_response") or {}
+    data = result.get("data") or {}
+    raw_chunks = data.get("chunks") or []
+    references = data.get("references") or []
+
+    answer = llm_response.get("content") or ""
+    llm_generated = bool(llm_response.get("llm_generated", True))
+    if not answer:
+        answer = "No relevant context found for the query."
+        llm_generated = False
+
+    ordered_chunks = []
+    for ch in raw_chunks:
+        if not isinstance(ch, dict):
+            continue
+        content = ch.get("content") or ""
+        if not content.strip():
+            continue
+        item = {
+            "reference_id": ch.get("reference_id", ""),
+            "chunk_id": ch.get("chunk_id", ""),
+            "file_path": ch.get("file_path", ""),
+            "content": content,
+        }
+        if "rerank_score" in ch:
+            item["rerank_score"] = ch.get("rerank_score")
+        ordered_chunks.append(item)
+
+    rerank_configured = getattr(rag, "rerank_model_func", None) is not None
+    retrieval_meta = {
+        "tenant_id": tenant_id,
+        "project_id": project_id,
+        "mode": param.mode,
+        "top_k": param.top_k,
+        "chunk_top_k": param.chunk_top_k,
+        "enable_rerank": param.enable_rerank,
+        "rerank_configured": rerank_configured,
+        "rerank_effective": bool(param.enable_rerank and rerank_configured),
+        "min_rerank_score": getattr(rag, "min_rerank_score", None),
+        "chunks_count": len(ordered_chunks),
+        "llm_generated": llm_generated,
+    }
+
+    return {
+        "response": answer,
+        "ordered_chunks": ordered_chunks,
+        "references": references,
+        "retrieval_meta": retrieval_meta,
+    }
+
+
 @ops_router.post("/evaluation/matrix-run")
 async def run_matrix_evaluation_endpoint(req: MatrixRunRequest):
     """Asynchronously starts a multi-parameter battle evaluation."""
+    engine = (req.eval_engine or "deepeval").strip().lower()
+    if engine != "deepeval":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported eval_engine '{req.eval_engine}': matrix evaluation currently supports 'deepeval' only.",
+        )
     tid = eval_task_mgr.create_task("matrix_evaluation", req.dict())
     try:
         from catalog_manager import catalog_mgr
@@ -2726,6 +2952,11 @@ async def run_matrix_evaluation_endpoint(req: MatrixRunRequest):
             modes=req.matrix_mode or req.modes or ["mix", "hybrid"],
             top_k=req.top_k,
             limit_count=req.limit,
+            chunk_top_k=req.chunk_top_k,
+            enable_rerank=req.enable_rerank,
+            user_prompt=req.user_prompt,
+            max_total_tokens=req.max_total_tokens,
+            params=req.model_dump() if hasattr(req, "model_dump") else req.dict(),
         )
     except Exception as ex:
         logger.warning(f"Failed to record eval run in catalog: {ex}")

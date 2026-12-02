@@ -48,6 +48,7 @@ class MLflowEvaluationTracker:
         self.tracking_uri = tracking_uri or os.getenv("MLFLOW_TRACKING_URI") or self.DEFAULT_TRACKING_URI
         self.experiment_name = experiment_name or os.getenv("MLFLOW_EXPERIMENT_NAME") or self.DEFAULT_EXPERIMENT_NAME
         self.active_run = None
+        self._last_run_id: Optional[str] = None
 
         # 确保 MLflow 认证凭据被正确注入环境 (支持 EvalFlow Basic Auth)
         if not os.getenv("MLFLOW_TRACKING_USERNAME"):
@@ -80,7 +81,7 @@ class MLflowEvaluationTracker:
     @property
     def run_id(self) -> Optional[str]:
         """Convenience property to access current run_id."""
-        return self.active_run.info.run_id if self.active_run else None
+        return self.active_run.info.run_id if self.active_run else self._last_run_id
 
     @contextmanager
     def start_run(self, run_name: Optional[str] = None, tags: Optional[Dict[str, str]] = None):
@@ -102,6 +103,7 @@ class MLflowEvaluationTracker:
                 tags=run_tags,
             ) as run:
                 self.active_run = run
+                self._last_run_id = run.info.run_id
                 run_url = f"{self.tracking_uri.rstrip('/')}/#/experiments/{self.experiment_id}/runs/{run.info.run_id}"
                 print(f"[MLFLOW_RUN] run_id={run.info.run_id} experiment_id={self.experiment_id}", flush=True)
                 print(f"📡 [MLflow] 成功建立上报链路，Run ID: {run.info.run_id}", flush=True)

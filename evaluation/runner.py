@@ -69,47 +69,22 @@ async def query_lightrag(
     user_prompt: Optional[str] = None,
     max_total_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Queries LightRAG /query with project isolation headers and advanced tuning parameters."""
-    headers = {
-        "Content-Type": "application/json",
-        "X-Project-Id": project_id,
-    }
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    """Queries evaluation ordered endpoint (with /query/data + /query fallback)."""
+    from evaluation.query_client import query_lightrag_ordered
 
-    payload: Dict[str, Any] = {
-        "query": question,
-        "mode": mode,
-        "include_references": True,
-        "include_chunk_content": True,
-        "response_type": "Multiple Paragraphs",
-        "top_k": top_k,
-    }
-    if chunk_top_k is not None:
-        payload["chunk_top_k"] = chunk_top_k
-    if enable_rerank is not None:
-        payload["enable_rerank"] = enable_rerank
-    if user_prompt:
-        payload["user_prompt"] = user_prompt
-    if max_total_tokens is not None:
-        payload["max_total_tokens"] = max_total_tokens
-
-    resp = await client.post(f"{rag_url.rstrip('/')}/query", json=payload, headers=headers)
-    resp.raise_for_status()
-    data = resp.json()
-
-    answer = data.get("response", "")
-    references = data.get("references", [])
-
-    contexts = []
-    for ref in references:
-        content = ref.get("content", [])
-        if isinstance(content, list):
-            contexts.extend(content)
-        elif isinstance(content, str):
-            contexts.append(content)
-
-    return {"answer": answer, "contexts": contexts}
+    return await query_lightrag_ordered(
+        client=client,
+        rag_url=rag_url,
+        question=question,
+        project_id=project_id,
+        token=token,
+        top_k=top_k,
+        mode=mode,
+        chunk_top_k=chunk_top_k,
+        enable_rerank=enable_rerank,
+        user_prompt=user_prompt,
+        max_total_tokens=max_total_tokens,
+    )
 
 
 async def run_evaluation(
@@ -133,7 +108,12 @@ async def run_evaluation(
     print(f"   • 目标项目ID:  {project_id}")
     print(f"   • 查询检索模式: {mode}")
     print(f"   • 召回候选数:  KG Top-K={top_k}, Chunk Top-K={chunk_top_k or '默认'}")
-    print(f"   • 启用重排:    {'是' if enable_rerank is not False else '否'}")
+    rerank_label = (
+        "显式开启 (True)"
+        if enable_rerank is True
+        else ("显式关闭 (False)" if enable_rerank is False else "跟随服务端默认 (RERANK_BY_DEFAULT)")
+    )
+    print(f"   • 重排策略:    {rerank_label}")
     if user_prompt:
         print(f"   • 自定义提示词: {user_prompt[:50]}...")
     print(f"   • 目标服务:    {rag_url}")
@@ -145,7 +125,7 @@ async def run_evaluation(
         return
 
     data = json.loads(dataset_path.read_text(encoding="utf-8"))
-    test_cases: List[Dict[str, Any]] = data.get("test_cases", [])
+    test_cases: List[Dict[str, Any]] = data.get("test_cases") or data.get("cases") or []
     if not test_cases:
         print("❌ 测试集内容为空！")
         return

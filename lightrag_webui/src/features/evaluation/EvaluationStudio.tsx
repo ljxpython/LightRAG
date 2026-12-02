@@ -81,6 +81,7 @@ interface TestCase {
   context?: string[]
   contexts?: string[]
   metadata?: Record<string, any>
+  [key: string]: any
 }
 
 interface DatasetDetail {
@@ -284,9 +285,10 @@ export default function EvaluationStudio() {
   // 模态框 2：多参数矩阵打擂
   const [matrixOpen, setMatrixOpen] = useState(false)
   const [selectedModes, setSelectedModes] = useState<string[]>(['mix', 'hybrid'])
-  const [topK, setTopK] = useState<number>(60)
+  const [topK, setTopK] = useState<number>(40)
   const [chunkTopK, setChunkTopK] = useState<number | null>(null)
   const [enableRerank, setEnableRerank] = useState<boolean | null>(null)
+  const [rerankAbTest, setRerankAbTest] = useState<boolean>(false)
   const [userPrompt, setUserPrompt] = useState<string>('')
   const [matrixConcurrency, setMatrixConcurrency] = useState<number>(3)
   const [evalEngine, setEvalEngine] = useState<string>('deepeval')
@@ -555,11 +557,17 @@ export default function EvaluationStudio() {
       const payload = {
         ...datasetDetail,
         cases_count: cases.length,
-        cases: cases.map((c) => ({
-          question: c.question,
-          ground_truth: c.ground_truth,
-          context: c.context || c.contexts || []
-        }))
+        cases: cases.map((c) => {
+          const rawCtx = c.contexts || c.context || []
+          const normalizedCtx = Array.isArray(rawCtx) ? rawCtx : rawCtx ? [String(rawCtx)] : []
+          return {
+            ...c,
+            question: c.question,
+            ground_truth: c.ground_truth,
+            contexts: normalizedCtx,
+            context: normalizedCtx
+          }
+        })
       }
 
       const res = await fetch(`/ops/evaluation/datasets/${encodeURIComponent(selectedDatasetName)}`, {
@@ -759,7 +767,8 @@ export default function EvaluationStudio() {
           matrix_mode: selectedModes,
           top_k: Number(topK),
           chunk_top_k: chunkTopK ?? undefined,
-          enable_rerank: enableRerank ?? undefined,
+          enable_rerank: rerankAbTest ? undefined : (enableRerank ?? undefined),
+          matrix_rerank: rerankAbTest ? [true, false] : undefined,
           user_prompt: userPrompt.trim() || undefined,
           concurrency: matrixConcurrency,
           limit: matrixLimitMode === 'quick' ? 5 : null,
@@ -2537,7 +2546,7 @@ export default function EvaluationStudio() {
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <label className="text-xs font-semibold text-foreground">
-                    检索召回限制 (Top-K)
+                    KG 实体/关系召回限制 (top_k)
                   </label>
                   <span className="font-mono text-xs font-bold text-indigo-500">{topK}</span>
                 </div>
@@ -2559,7 +2568,7 @@ export default function EvaluationStudio() {
                 </div>
                 <div className="grid grid-cols-2 gap-2 text-xs">
                   <div className="space-y-1">
-                    <label className="text-[10px] text-muted-foreground">Chunk Top-K</label>
+                    <label className="text-[10px] text-muted-foreground">Chunk Top-K (切片与 Rerank 上限)</label>
                     <input
                       type="number"
                       min={1}
@@ -2573,12 +2582,13 @@ export default function EvaluationStudio() {
                   <div className="space-y-1">
                     <label className="text-[10px] text-muted-foreground">Rerank 重排器</label>
                     <select
+                      disabled={rerankAbTest}
                       value={enableRerank === null ? 'default' : enableRerank ? 'true' : 'false'}
                       onChange={(e) => {
                         const v = e.target.value
                         setEnableRerank(v === 'default' ? null : v === 'true')
                       }}
-                      className="w-full h-7 px-2 rounded border border-border bg-background text-xs"
+                      className="w-full h-7 px-2 rounded border border-border bg-background text-xs disabled:opacity-50"
                     >
                       <option value="default">系统默认</option>
                       <option value="true">开启 Rerank</option>
@@ -2586,6 +2596,15 @@ export default function EvaluationStudio() {
                     </select>
                   </div>
                 </div>
+                <label className="flex items-center gap-2 text-[11px] text-indigo-600 dark:text-indigo-400 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={rerankAbTest}
+                    onChange={(e) => setRerankAbTest(e.target.checked)}
+                    className="size-3.5 accent-indigo-500"
+                  />
+                  <span>⚔️ 一键 Rerank 开关对照实验（自动并发对比 开启 vs 关闭）</span>
+                </label>
                 <div className="space-y-1">
                   <label className="text-[10px] text-muted-foreground">附加 Prompt 约束 (user_prompt)</label>
                   <textarea

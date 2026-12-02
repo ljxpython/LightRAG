@@ -320,54 +320,70 @@ async def query_lightrag(
     user_prompt: Optional[str] = None,
     max_total_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Queries LightRAG /query with project isolation headers and advanced tuning parameters."""
-    import urllib.parse
-    headers = {
-        "Content-Type": "application/json",
-        "X-Project-Id": urllib.parse.quote(str(project_id)),
-    }
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    """Queries evaluation ordered endpoint (with /query/data + /query fallback)."""
+    from evaluation.query_client import query_lightrag_ordered
 
-    payload: Dict[str, Any] = {
-        "query": question,
-        "mode": mode,
-        "include_references": True,
-        "include_chunk_content": True,
-        "response_type": "Multiple Paragraphs",
-        "top_k": top_k,
-    }
-    if chunk_top_k is not None:
-        payload["chunk_top_k"] = chunk_top_k
-    if enable_rerank is not None:
-        payload["enable_rerank"] = enable_rerank
-    if user_prompt:
-        payload["user_prompt"] = user_prompt
-    if max_total_tokens is not None:
-        payload["max_total_tokens"] = max_total_tokens
-
-    query_url = f"{rag_url.rstrip('/')}/query?project_id={urllib.parse.quote(str(project_id))}"
-    resp = await client.post(query_url, json=payload, headers=headers)
-    resp.raise_for_status()
-    data = resp.json()
-
-    answer = data.get("response", "")
-    references = data.get("references", [])
-
-    contexts = []
-    for ref in references:
-        content = ref.get("content", [])
-        if isinstance(content, list):
-            contexts.extend(content)
-        elif isinstance(content, str):
-            contexts.append(content)
-
-    return {"answer": answer, "contexts": contexts}
+    return await query_lightrag_ordered(
+        client=client,
+        rag_url=rag_url,
+        question=question,
+        project_id=project_id,
+        token=token,
+        top_k=top_k,
+        mode=mode,
+        chunk_top_k=chunk_top_k,
+        enable_rerank=enable_rerank,
+        user_prompt=user_prompt,
+        max_total_tokens=max_total_tokens,
+    )
 
 
 # ----------------------------------------------------------------------
 # DeepEval Runner Core Pipeline
 # ----------------------------------------------------------------------
+def build_variant_key(
+    mode: str,
+    top_k: int,
+    chunk_top_k: Optional[int] = None,
+    enable_rerank: Optional[bool] = None,
+) -> str:
+    """Builds a unique deterministic variant identifier for multi-dimension matrix runs."""
+    parts = [mode, f"topk{top_k}"]
+    if chunk_top_k is not None:
+        parts.append(f"ctk{chunk_top_k}")
+    if enable_rerank is True:
+        parts.append("rerank_on")
+    elif enable_rerank is False:
+        parts.append("rerank_off")
+    return "_".join(parts)
+
+
+def parse_rerank_matrix_arg(raw: Optional[str]) -> List[Optional[bool]]:
+    """Parses comma-separated rerank flags (e.g. 'true,false' or 'on,off,default')."""
+    if not raw:
+        return []
+    out: List[Optional[bool]] = []
+    for item in raw.split(","):
+        val = item.strip().lower()
+        if not val:
+            continue
+        if val in ("true", "1", "on", "yes"):
+            out.append(True)
+        elif val in ("false", "0", "off", "no"):
+            out.append(False)
+        elif val in ("default", "none", "null"):
+            out.append(None)
+    return out
+
+
+def resolve_judge_max_contexts(chunk_top_k: Optional[int] = None) -> int:
+    """Aligns judge context limit with effective chunk_top_k (default 20) up to safe cap."""
+    env_default = int(os.getenv("EVAL_MAX_CONTEXTS", "20"))
+    hard_cap = int(os.getenv("EVAL_MAX_CONTEXTS_CAP", "50"))
+    effective_ctk = int(chunk_top_k) if (chunk_top_k is not None and int(chunk_top_k) > 0) else 20
+    return min(hard_cap, max(env_default, effective_ctk))
+
+
 async def evaluate_single_case_deepeval(
     idx: int,
     question: str,
@@ -381,11 +397,16 @@ async def evaluate_single_case_deepeval(
     assertion_rule: Optional[str] = None,
     fake_answer: Optional[str] = None,
     mode: Optional[str] = None,
+    max_contexts_override: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Evaluates a single test case using DeepEval metrics with granular reasons."""
-    # 对切片进行安全保护，防止单个超大切片或过多切片挤爆裁判大模型上下文与输出 Token
+    # 对切片进行安全保护，同时与实际 chunk_top_k 对齐，避免生成侧看到而裁判侧被截断
     max_chunk_chars = int(os.getenv("EVAL_MAX_CHUNK_CHARS", "3000"))
-    max_contexts = int(os.getenv("EVAL_MAX_CONTEXTS", "15"))
+    max_contexts = (
+        max_contexts_override
+        if max_contexts_override is not None
+        else resolve_judge_max_contexts()
+    )
     safe_contexts = []
     for c in contexts[:max_contexts]:
         if c and c.strip():
@@ -543,6 +564,7 @@ async def run_deepeval_suite(
     mlflow_enabled: bool = True,
     experiment_name: Optional[str] = None,
     mlflow_tracking_uri: Optional[str] = None,
+    results_subdir: Optional[str] = None,
 ):
     print("=" * 80)
     print("🎯 启动独立外挂式 DeepEval 工业级断言与诊断评测")
@@ -550,7 +572,12 @@ async def run_deepeval_suite(
     print(f"   • 目标项目ID:  {project_id}")
     print(f"   • 查询检索模式: {mode}")
     print(f"   • 召回候选数:  KG Top-K={top_k}, Chunk Top-K={chunk_top_k or '默认'}")
-    print(f"   • 启用重排:    {'是' if enable_rerank is not False else '否'}")
+    rerank_label = (
+        "显式开启 (True)"
+        if enable_rerank is True
+        else ("显式关闭 (False)" if enable_rerank is False else "跟随服务端默认 (RERANK_BY_DEFAULT)")
+    )
+    print(f"   • 重排策略:    {rerank_label}")
     if user_prompt:
         print(f"   • 自定义提示词: {user_prompt[:50]}...")
     print(f"   • 目标服务:    {rag_url}")
@@ -568,7 +595,7 @@ async def run_deepeval_suite(
         return
 
     data = json.loads(dataset_path.read_text(encoding="utf-8"))
-    test_cases: List[Dict[str, Any]] = data.get("test_cases", [])
+    test_cases: List[Dict[str, Any]] = data.get("test_cases") or data.get("cases") or []
     if limit is not None and limit > 0:
         test_cases = test_cases[:limit]
     if not test_cases:
@@ -625,7 +652,8 @@ async def run_deepeval_suite(
             enabled=True,
         )
 
-    run_name = f"deepeval_{project_id}_{mode}_topk{top_k}"
+    variant_key = build_variant_key(mode, top_k, chunk_top_k, enable_rerank)
+    run_name = f"deepeval_{project_id}_{variant_key}"
     run_cm = (
         tracker.start_run(run_name=run_name, tags={"framework": "DeepEval", "project": project_id, "mode": mode})
         if (tracker and tracker.enabled)
@@ -656,6 +684,7 @@ async def run_deepeval_suite(
         print(f"\n📊 [Step 3/3] 开始全量 DeepEval 断言评测 (共 {len(test_cases)} 题，协程并发度: {concurrency})...", flush=True)
         semaphore = asyncio.Semaphore(concurrency)
         completed_cases = 0
+        observed_rerank_meta: List[Dict[str, Any]] = []
 
         async with httpx.AsyncClient(timeout=120.0) as client:
             async def _eval_case_worker(idx: int, case: Dict[str, Any], total_cases: int) -> Dict[str, Any]:
@@ -707,6 +736,9 @@ async def run_deepeval_suite(
                                 latency = round(time.time() - t0, 2)
                                 ans = rag_res["answer"]
                                 ctxs = rag_res["contexts"]
+                                r_meta = rag_res.get("retrieval_meta") or {}
+                                if r_meta:
+                                    observed_rerank_meta.append(r_meta)
                                 if ret_span:
                                     ret_span.set_outputs({
                                         "contexts_count": len(ctxs),
@@ -761,6 +793,9 @@ async def run_deepeval_suite(
                                     assertion_rule=a_rule,
                                     fake_answer=fake_ans,
                                     mode=mode,
+                                    max_contexts_override=resolve_judge_max_contexts(
+                                        (rag_res.get("retrieval_meta") or {}).get("chunk_top_k") or chunk_top_k
+                                    ),
                                 )
                                 if judge_span:
                                     judge_span.set_outputs({
@@ -860,9 +895,13 @@ async def run_deepeval_suite(
             results = list(gathered_results)
             results.sort(key=lambda r: r.get("test_number", 0))
 
-        # Summary Report
-        results_dir = Path(__file__).parent / "results"
+        # Summary Report (task-isolated subdir when results_subdir is provided)
+        base_results_dir = Path(__file__).parent / "results"
+        results_dir = (base_results_dir / Path(results_subdir).name) if results_subdir else base_results_dir
         csv_path, json_path = save_deepeval_reports(results, results_dir)
+        rel_report_file = f"{Path(results_subdir).name}/{json_path.name}" if results_subdir else json_path.name
+        rel_csv_file = f"{Path(results_subdir).name}/{csv_path.name}" if results_subdir else csv_path.name
+        print(f"[REPORT_FILE] file={rel_report_file}", flush=True)
 
         print("\n" + "=" * 80)
         print("🏆 DeepEval 评测全量执行完毕！汇总统计:")
@@ -874,6 +913,10 @@ async def run_deepeval_suite(
         for m in ["faithfulness", "answer_relevancy", "contextual_recall", "contextual_precision"]:
             vals = [r["scores"][m] for r in results if r.get("scores", {}).get(m) is not None]
             avg_scores[m] = sum(vals) / len(vals) if vals else 0.0
+        for extra_m in ["refusal_assertion", "counterfactual_assertion"]:
+            vals = [r["scores"][extra_m] for r in results if r.get("scores", {}).get(extra_m) is not None]
+            if vals:
+                avg_scores[extra_m] = round(sum(vals) / len(vals), 4)
 
         suite_duration = round(time.time() - suite_t0, 2)
         avg_case_duration = round(sum(r.get("total_duration_seconds", 0.0) for r in results) / total_cases, 2) if total_cases else 0.0
@@ -901,6 +944,11 @@ async def run_deepeval_suite(
                 "top_k": top_k,
                 "chunk_top_k": chunk_top_k,
                 "enable_rerank": enable_rerank,
+                "rerank_effective": (
+                    observed_rerank_meta[0].get("rerank_effective")
+                    if observed_rerank_meta
+                    else "unknown"
+                ),
                 "threshold": threshold,
                 "dataset": dataset_path.name,
                 "total_cases": total_cases,
@@ -929,9 +977,18 @@ async def run_deepeval_suite(
     core_scores = [avg_scores.get(m, 0.0) for m in ["faithfulness", "answer_relevancy", "contextual_recall", "contextual_precision"]]
     overall_mean = sum(core_scores) / len(core_scores) if core_scores else 0.0
 
+    rerank_eff = (
+        observed_rerank_meta[0].get("rerank_effective")
+        if observed_rerank_meta
+        else None
+    )
     return {
+        "variant_key": variant_key,
         "mode": mode,
         "top_k": top_k,
+        "chunk_top_k": chunk_top_k,
+        "enable_rerank": enable_rerank,
+        "rerank_effective": rerank_eff,
         "total_cases": total_cases,
         "success_cases": success_cases,
         "pass_rate": round(success_cases / total_cases, 4) if total_cases else 0.0,
@@ -941,8 +998,8 @@ async def run_deepeval_suite(
         "avg_case_duration_seconds": avg_case_duration,
         "avg_rag_duration_seconds": avg_rag_duration,
         "avg_judge_duration_seconds": avg_judge_duration,
-        "report_file": json_path.name,
-        "csv_file": csv_path.name,
+        "report_file": rel_report_file,
+        "csv_file": rel_csv_file,
         "run_id": ret_run_id,
     }
 
@@ -1067,18 +1124,50 @@ def main():
         default=None,
         help="Comma-separated top-k values for matrix evaluation (e.g. '20,40')",
     )
+    parser.add_argument(
+        "--matrix-chunk-top-k",
+        type=str,
+        default=None,
+        help="Comma-separated chunk_top_k values for matrix evaluation (e.g. '6,12,20')",
+    )
+    parser.add_argument(
+        "--matrix-rerank",
+        type=str,
+        default=None,
+        help="Comma-separated rerank flags for matrix evaluation (e.g. 'true,false')",
+    )
+    parser.add_argument(
+        "--task-id",
+        type=str,
+        default=None,
+        help="Optional task ID for isolated result directory (evaluation/results/<task_id>/)",
+    )
 
     args = parser.parse_args()
 
     modes = [m.strip() for m in args.matrix_mode.split(",") if m.strip()] if args.matrix_mode else [args.mode]
     top_ks = [int(k.strip()) for k in args.matrix_top_k.split(",") if k.strip()] if args.matrix_top_k else [args.top_k]
+    chunk_top_ks = (
+        [int(k.strip()) for k in args.matrix_chunk_top_k.split(",") if k.strip()]
+        if args.matrix_chunk_top_k
+        else [args.chunk_top_k]
+    )
+    reranks = parse_rerank_matrix_arg(args.matrix_rerank) if args.matrix_rerank else [args.enable_rerank]
+    if not reranks:
+        reranks = [args.enable_rerank]
 
-    if len(modes) > 1 or len(top_ks) > 1:
+    is_matrix = len(modes) > 1 or len(top_ks) > 1 or len(chunk_top_ks) > 1 or len(reranks) > 1
+    results_subdir = Path(args.task_id).name if args.task_id else None
+
+    if is_matrix:
+        total_rounds = len(modes) * len(top_ks) * len(chunk_top_ks) * len(reranks)
         print("=" * 80, flush=True)
         print("⚔️  启动 LightRAG 多参数矩阵打擂横向对比评测 (Matrix Evaluation)", flush=True)
         print(f"   • 评测模式组合: {modes}", flush=True)
         print(f"   • Top-K 候选组合: {top_ks}", flush=True)
-        print(f"   • 总打擂轮次:   {len(modes) * len(top_ks)} 轮", flush=True)
+        print(f"   • Chunk Top-K 组合: {chunk_top_ks}", flush=True)
+        print(f"   • Rerank 组合: {reranks}", flush=True)
+        print(f"   • 总打擂轮次:   {total_rounds} 轮", flush=True)
         if args.limit:
             print(f"   • 🚀 极速打擂验证模式: 仅抽样前 {args.limit} 题 (快速出分)", flush=True)
         print("=" * 80, flush=True)
@@ -1086,57 +1175,67 @@ def main():
         matrix_results = []
         for m in modes:
             for k in top_ks:
-                print(f"\n▶️ [打擂子任务] 正在运行模式: mode={m}, top_k={k}...")
-                sub_res = asyncio.run(
-                    run_deepeval_suite(
-                        dataset_path=args.dataset,
-                        project_id=args.project,
-                        rag_url=args.rag_url,
-                        top_k=k,
-                        concurrency=args.concurrency,
-                        threshold=args.threshold,
-                        limit=args.limit,
-                        mode=m,
-                        chunk_top_k=args.chunk_top_k,
-                        enable_rerank=args.enable_rerank,
-                        user_prompt=args.user_prompt,
-                        max_total_tokens=args.max_total_tokens,
-                        mlflow_enabled=args.mlflow_enabled,
-                        experiment_name=args.experiment_name,
-                        mlflow_tracking_uri=args.mlflow_tracking_uri,
-                    )
-                )
-                if sub_res:
-                    matrix_results.append(sub_res)
+                for ctk in chunk_top_ks:
+                    for rr in reranks:
+                        print(f"\n▶️ [打擂子任务] mode={m}, top_k={k}, chunk_top_k={ctk}, enable_rerank={rr}...")
+                        sub_res = asyncio.run(
+                            run_deepeval_suite(
+                                dataset_path=args.dataset,
+                                project_id=args.project,
+                                rag_url=args.rag_url,
+                                top_k=k,
+                                concurrency=args.concurrency,
+                                threshold=args.threshold,
+                                limit=args.limit,
+                                mode=m,
+                                chunk_top_k=ctk,
+                                enable_rerank=rr,
+                                user_prompt=args.user_prompt,
+                                max_total_tokens=args.max_total_tokens,
+                                mlflow_enabled=args.mlflow_enabled,
+                                experiment_name=args.experiment_name,
+                                mlflow_tracking_uri=args.mlflow_tracking_uri,
+                                results_subdir=results_subdir,
+                            )
+                        )
+                        if sub_res:
+                            matrix_results.append(sub_res)
 
-        # 导出多模式矩阵打擂汇总报告 (Matrix Summary Protocol)
-        res_dir = Path(__file__).parent / "results"
+        # 导出多维度矩阵打擂汇总报告 (Matrix Summary Protocol)
+        base_res_dir = Path(__file__).parent / "results"
+        res_dir = (base_res_dir / results_subdir) if results_subdir else base_res_dir
         res_dir.mkdir(parents=True, exist_ok=True)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         summary_name = f"deepeval_matrix_summary_{ts}.json"
         summary_path = res_dir / summary_name
+        rel_summary = f"{results_subdir}/{summary_name}" if results_subdir else summary_name
         summary_payload = {
             "type": "matrix_summary",
+            "task_id": results_subdir,
             "dataset": args.dataset.name,
             "project_id": args.project,
             "created_at": datetime.now().isoformat(),
             "rounds": len(matrix_results),
             "modes": modes,
             "top_ks": top_ks,
+            "chunk_top_ks": chunk_top_ks,
+            "reranks": reranks,
             "mode_results": matrix_results,
         }
         with open(summary_path, "w", encoding="utf-8") as fp:
             json.dump(summary_payload, fp, indent=2, ensure_ascii=False)
 
-        print(f"\n[MATRIX_SUMMARY] file={summary_path.name}", flush=True)
+        print(f"\n[MATRIX_SUMMARY] file={rel_summary}", flush=True)
         print("\n" + "=" * 80)
-        print(f"🏁 全参数矩阵打擂评测执行完毕！已聚合生成打擂汇总: {summary_path.name}")
+        print(f"🏁 全参数矩阵打擂评测执行完毕！已聚合生成打擂汇总: {rel_summary}")
         print(f"🔗 请访问 MLflow 平台大屏勾选上述 Runs 进行可视化横向打擂对比 (Compare Runs):")
         print(f"   {args.mlflow_tracking_uri or 'http://49.233.222.54:9128'}")
         print("=" * 80)
     else:
         active_mode = modes[0] if modes else args.mode
         active_top_k = top_ks[0] if top_ks else args.top_k
+        active_ctk = chunk_top_ks[0] if chunk_top_ks else args.chunk_top_k
+        active_rr = reranks[0] if reranks else args.enable_rerank
         asyncio.run(
             run_deepeval_suite(
                 dataset_path=args.dataset,
@@ -1147,13 +1246,14 @@ def main():
                 threshold=args.threshold,
                 limit=args.limit,
                 mode=active_mode,
-                chunk_top_k=args.chunk_top_k,
-                enable_rerank=args.enable_rerank,
+                chunk_top_k=active_ctk,
+                enable_rerank=active_rr,
                 user_prompt=args.user_prompt,
                 max_total_tokens=args.max_total_tokens,
                 mlflow_enabled=args.mlflow_enabled,
                 experiment_name=args.experiment_name,
                 mlflow_tracking_uri=args.mlflow_tracking_uri,
+                results_subdir=results_subdir,
             )
         )
 

@@ -78,6 +78,11 @@ class CatalogManager:
                     pass_rate REAL,
                     metrics_summary_json TEXT,
                     report_file TEXT,
+                    chunk_top_k INTEGER,
+                    enable_rerank INTEGER,
+                    user_prompt TEXT,
+                    max_total_tokens INTEGER,
+                    params_json TEXT,
                     created_at TEXT,
                     completed_at TEXT
                 );
@@ -90,6 +95,11 @@ class CatalogManager:
                 ("pass_rate", "REAL"),
                 ("metrics_summary_json", "TEXT"),
                 ("report_file", "TEXT"),
+                ("chunk_top_k", "INTEGER"),
+                ("enable_rerank", "INTEGER"),
+                ("user_prompt", "TEXT"),
+                ("max_total_tokens", "INTEGER"),
+                ("params_json", "TEXT"),
             ]:
                 if col not in existing_cols:
                     try:
@@ -206,17 +216,63 @@ class CatalogManager:
         top_k: int = 40,
         limit_count: Optional[int] = None,
         status: str = "running",
+        chunk_top_k: Optional[int] = None,
+        enable_rerank: Optional[bool] = None,
+        user_prompt: Optional[str] = None,
+        max_total_tokens: Optional[int] = None,
+        params: Optional[Dict[str, Any]] = None,
     ):
         now = datetime.now(timezone.utc).isoformat()
+        rerank_int = None if enable_rerank is None else (1 if enable_rerank else 0)
+        params_json = json.dumps(params, ensure_ascii=False) if params is not None else None
         with self._get_conn() as conn:
             conn.execute("""
-                INSERT INTO eval_runs (task_id, project_id, dataset_name, modes_json, top_k, limit_count, status, progress, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 10, ?)
+                INSERT INTO eval_runs (
+                    task_id, project_id, dataset_name, modes_json, top_k, limit_count,
+                    status, progress, chunk_top_k, enable_rerank, user_prompt, max_total_tokens,
+                    params_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, 10, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id) DO UPDATE SET
                     status = excluded.status,
-                    progress = excluded.progress;
-            """, (task_id, project_id, dataset_name, json.dumps(modes), top_k, limit_count, status, now))
+                    progress = excluded.progress,
+                    chunk_top_k = COALESCE(excluded.chunk_top_k, eval_runs.chunk_top_k),
+                    enable_rerank = COALESCE(excluded.enable_rerank, eval_runs.enable_rerank),
+                    user_prompt = COALESCE(excluded.user_prompt, eval_runs.user_prompt),
+                    max_total_tokens = COALESCE(excluded.max_total_tokens, eval_runs.max_total_tokens),
+                    params_json = COALESCE(excluded.params_json, eval_runs.params_json);
+            """, (
+                task_id, project_id, dataset_name, json.dumps(modes), top_k, limit_count,
+                status, chunk_top_k, rerank_int, user_prompt, max_total_tokens, params_json, now
+            ))
             conn.commit()
+
+    @staticmethod
+    def _row_to_eval_run(r) -> Dict[str, Any]:
+        rerank_val = None if r[16] is None else bool(r[16])
+        return {
+            "task_id": r[0],
+            "project_id": r[1],
+            "dataset_name": r[2],
+            "modes": json.loads(r[3]) if r[3] else [],
+            "top_k": r[4],
+            "limit_count": r[5],
+            "status": r[6],
+            "progress": r[7],
+            "runs": json.loads(r[8]) if r[8] else [],
+            "result_url": r[9],
+            "overall_score": r[10],
+            "pass_rate": r[11],
+            "metrics_summary": json.loads(r[12]) if r[12] else {},
+            "report_file": r[13],
+            "created_at": r[14],
+            "completed_at": r[15],
+            "enable_rerank": rerank_val,
+            "chunk_top_k": r[17],
+            "user_prompt": r[18],
+            "max_total_tokens": r[19],
+            "params": json.loads(r[20]) if r[20] else {},
+        }
 
     def update_eval_run(
         self,
@@ -249,80 +305,39 @@ class CatalogManager:
             """, (status, progress, runs_json, result_url, overall_score, pass_rate, metrics_json, report_file, now, task_id))
             conn.commit()
 
+    _EVAL_RUN_COLS = """task_id, project_id, dataset_name, modes_json, top_k, limit_count,
+                           status, progress, runs_json, result_url, overall_score, pass_rate,
+                           metrics_summary_json, report_file, created_at, completed_at,
+                           enable_rerank, chunk_top_k, user_prompt, max_total_tokens, params_json"""
+
     def list_eval_runs(self, project_id: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
         with self._get_conn() as conn:
             if project_id and project_id != "all":
-                cursor = conn.execute("""
-                    SELECT task_id, project_id, dataset_name, modes_json, top_k, limit_count,
-                           status, progress, runs_json, result_url, overall_score, pass_rate,
-                           metrics_summary_json, report_file, created_at, completed_at
+                cursor = conn.execute(f"""
+                    SELECT {self._EVAL_RUN_COLS}
                     FROM eval_runs
                     WHERE project_id = ?
                     ORDER BY created_at DESC
                     LIMIT ?;
                 """, (project_id, limit))
             else:
-                cursor = conn.execute("""
-                    SELECT task_id, project_id, dataset_name, modes_json, top_k, limit_count,
-                           status, progress, runs_json, result_url, overall_score, pass_rate,
-                           metrics_summary_json, report_file, created_at, completed_at
+                cursor = conn.execute(f"""
+                    SELECT {self._EVAL_RUN_COLS}
                     FROM eval_runs
                     ORDER BY created_at DESC
                     LIMIT ?;
                 """, (limit,))
-            rows = cursor.fetchall()
-            results = []
-            for r in rows:
-                results.append({
-                    "task_id": r[0],
-                    "project_id": r[1],
-                    "dataset_name": r[2],
-                    "modes": json.loads(r[3]) if r[3] else [],
-                    "top_k": r[4],
-                    "limit_count": r[5],
-                    "status": r[6],
-                    "progress": r[7],
-                    "runs": json.loads(r[8]) if r[8] else [],
-                    "result_url": r[9],
-                    "overall_score": r[10],
-                    "pass_rate": r[11],
-                    "metrics_summary": json.loads(r[12]) if r[12] else {},
-                    "report_file": r[13],
-                    "created_at": r[14],
-                    "completed_at": r[15],
-                })
-            return results
+            return [self._row_to_eval_run(r) for r in cursor.fetchall()]
 
     def get_eval_run(self, task_id: str) -> Optional[Dict[str, Any]]:
         with self._get_conn() as conn:
-            cursor = conn.execute("""
-                SELECT task_id, project_id, dataset_name, modes_json, top_k, limit_count,
-                       status, progress, runs_json, result_url, overall_score, pass_rate,
-                       metrics_summary_json, report_file, created_at, completed_at
+            cursor = conn.execute(f"""
+                SELECT {self._EVAL_RUN_COLS}
                 FROM eval_runs
                 WHERE task_id = ?;
             """, (task_id,))
             r = cursor.fetchone()
-            if not r:
-                return None
-            return {
-                "task_id": r[0],
-                "project_id": r[1],
-                "dataset_name": r[2],
-                "modes": json.loads(r[3]) if r[3] else [],
-                "top_k": r[4],
-                "limit_count": r[5],
-                "status": r[6],
-                "progress": r[7],
-                "runs": json.loads(r[8]) if r[8] else [],
-                "result_url": r[9],
-                "overall_score": r[10],
-                "pass_rate": r[11],
-                "metrics_summary": json.loads(r[12]) if r[12] else {},
-                "report_file": r[13],
-                "created_at": r[14],
-                "completed_at": r[15],
-            }
+            return self._row_to_eval_run(r) if r else None
 
     def delete_eval_run(self, task_id: str) -> bool:
         """Deletes an evaluation run record and cleans up associated report file."""

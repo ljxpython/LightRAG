@@ -108,7 +108,7 @@ class DiagnosisToolbox:
         metrics_summary = run_info.get("metrics_summary") or {}
         report_name: Optional[str] = None
         for mb in metrics_summary.get("mode_breakdown", []):
-            if mb.get("mode") == target_mode:
+            if mb.get("variant_key") == mode or mb.get("mode") == target_mode:
                 report_name = mb.get("report_file")
                 break
         if not report_name:
@@ -116,8 +116,11 @@ class DiagnosisToolbox:
 
         cases: List[Dict[str, Any]] = []
         if report_name:
-            candidate = self.results_dir / Path(report_name).name
-            if candidate.is_file():
+            base_res = self.results_dir.resolve()
+            cand_rel = (self.results_dir / report_name).resolve()
+            cand_flat = (self.results_dir / Path(report_name).name).resolve()
+            candidate = cand_rel if (base_res in cand_rel.parents and cand_rel.is_file()) else cand_flat
+            if base_res in candidate.parents and candidate.is_file():
                 try:
                     raw = json.loads(candidate.read_text(encoding="utf-8"))
                     if isinstance(raw, list):
@@ -164,6 +167,9 @@ class DiagnosisToolbox:
             "available_modes": run_info.get("modes") or [],
             "current_mode": target_mode,
             "top_k": run_info.get("top_k"),
+            "chunk_top_k": run_info.get("chunk_top_k"),
+            "enable_rerank": run_info.get("enable_rerank"),
+            "user_prompt": run_info.get("user_prompt"),
             "status": run_info.get("status"),
             "overall_score": overall_score,
             "pass_rate": pass_rate,
@@ -457,9 +463,20 @@ class DiagnosisToolbox:
             vals = [float((c.get("scores") or {}).get(key)) for c in cases_list if isinstance((c.get("scores") or {}).get(key), (int, float))]
             return round(sum(vals) / len(vals), 4) if vals else 0.0
 
-        metric_keys = ["faithfulness", "answer_relevancy", "contextual_recall", "contextual_precision", "counterfactual"]
+        metric_keys = [
+            "faithfulness",
+            "answer_relevancy",
+            "contextual_recall",
+            "contextual_precision",
+            "refusal_assertion",
+            "counterfactual_assertion",
+        ]
         metrics_diff = {}
         for mk in metric_keys:
+            has_b = any((c.get("scores") or {}).get(mk) is not None for c in b_cases)
+            has_c = any((c.get("scores") or {}).get(mk) is not None for c in c_cases)
+            if mk in ("refusal_assertion", "counterfactual_assertion") and not has_b and not has_c:
+                continue
             bv = _avg_metric(b_cases, mk)
             cv = _avg_metric(c_cases, mk)
             metrics_diff[mk] = {"baseline": bv, "comparison": cv, "delta": round(cv - bv, 4)}
@@ -499,6 +516,8 @@ class DiagnosisToolbox:
                 "dataset_name": r.get("dataset_name"),
                 "modes": r.get("modes"),
                 "top_k": r.get("top_k"),
+                "chunk_top_k": r.get("chunk_top_k"),
+                "enable_rerank": r.get("enable_rerank"),
                 "status": r.get("status"),
                 "overall_score": r.get("overall_score"),
                 "pass_rate": r.get("pass_rate"),

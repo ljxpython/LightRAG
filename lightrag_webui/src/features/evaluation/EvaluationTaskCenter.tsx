@@ -63,6 +63,9 @@ import {
 export interface ModeResultItem {
   mode: string
   top_k: number
+  chunk_top_k?: number | null
+  enable_rerank?: boolean | null
+  variant_key?: string
   total_cases?: number
   success_cases?: number
   pass_rate?: number
@@ -83,6 +86,11 @@ export interface EvalRunItem {
   dataset_name: string
   modes: string[]
   top_k: number
+  chunk_top_k?: number | null
+  enable_rerank?: boolean | null
+  user_prompt?: string | null
+  max_total_tokens?: number | null
+  params?: Record<string, any>
   limit_count?: number | null
   status: 'running' | 'completed' | 'failed' | 'aborted'
   progress: number
@@ -350,6 +358,12 @@ export default function EvaluationTaskCenter({
         matrix_mode: item.modes && item.modes.length > 0 ? item.modes : ['mix'],
         modes: item.modes && item.modes.length > 0 ? item.modes : ['mix'],
         top_k: item.top_k || 40,
+        chunk_top_k: item.chunk_top_k ?? undefined,
+        enable_rerank: item.enable_rerank ?? undefined,
+        matrix_chunk_top_k: item.params?.matrix_chunk_top_k ?? undefined,
+        matrix_rerank: item.params?.matrix_rerank ?? undefined,
+        user_prompt: item.user_prompt || undefined,
+        max_total_tokens: item.max_total_tokens ?? undefined,
         concurrency: rerunConcurrency,
         limit: item.limit_count || null,
         eval_engine: 'deepeval',
@@ -739,6 +753,25 @@ export default function EvaluationTaskCenter({
                 </div>
                 <span>•</span>
                 <span>Top-K: {r.top_k}</span>
+                {typeof r.chunk_top_k === 'number' && (
+                  <>
+                    <span>•</span>
+                    <span>Chunk: {r.chunk_top_k}</span>
+                  </>
+                )}
+                <span>•</span>
+                <span
+                  className={cn(
+                    'px-1.5 py-0.2 rounded text-[10px] font-mono border',
+                    r.enable_rerank === true
+                      ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
+                      : r.enable_rerank === false
+                        ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30'
+                        : 'bg-muted/50 text-muted-foreground border-border/60'
+                  )}
+                >
+                  Rerank: {Array.isArray(r.params?.matrix_rerank) && r.params.matrix_rerank.length > 1 ? '对照(开/关)' : r.enable_rerank === true ? '开启' : r.enable_rerank === false ? '关闭' : '默认'}
+                </span>
                 <span>•</span>
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <span className="text-muted-foreground/80">检索模式:</span>
@@ -974,16 +1007,18 @@ export default function EvaluationTaskCenter({
                             onClick={() => {
                               const mbList = taskDetail.metrics_summary?.mode_breakdown || []
                               if (mbList.length >= 2) {
+                                const k0 = mbList[0].variant_key || mbList[0].mode
+                                const k1 = mbList[1].variant_key || mbList[1].mode
                                 setCompareTargets([
                                   {
                                     task_id: taskDetail.task_id,
-                                    mode: mbList[0].mode,
-                                    label: `打擂 #${taskDetail.task_id.slice(-8)} (${mbList[0].mode})`
+                                    mode: k0,
+                                    label: `打擂 #${taskDetail.task_id.slice(-8)} (${k0})`
                                   },
                                   {
                                     task_id: taskDetail.task_id,
-                                    mode: mbList[1].mode,
-                                    label: `打擂 #${taskDetail.task_id.slice(-8)} (${mbList[1].mode})`
+                                    mode: k1,
+                                    label: `打擂 #${taskDetail.task_id.slice(-8)} (${k1})`
                                   }
                                 ])
                                 setCompareModalOpen(true)
@@ -1000,14 +1035,16 @@ export default function EvaluationTaskCenter({
 
                       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
                         {taskDetail.metrics_summary.mode_breakdown.map((mb) => {
+                          const vKey = mb.variant_key || mb.mode
                           const isCurrentMode =
-                            (activeTaskMode[r.task_id] || taskDetail.modes?.[0]) === mb.mode
+                            (activeTaskMode[r.task_id] || taskDetail.current_mode || taskDetail.modes?.[0]) === vKey ||
+                            (activeTaskMode[r.task_id] === mb.mode && !mb.variant_key)
                           const sc = typeof mb.overall_score === 'number' ? mb.overall_score : null
                           const pr = typeof mb.pass_rate === 'number' ? mb.pass_rate : null
 
                           return (
                             <div
-                              key={mb.mode}
+                              key={vKey}
                               className={cn(
                                 'p-3 rounded-lg border transition-all text-xs space-y-2',
                                 isCurrentMode
@@ -1016,13 +1053,26 @@ export default function EvaluationTaskCenter({
                               )}
                             >
                               <div className="flex items-center justify-between">
-                                <span className="font-mono font-bold text-sm text-foreground flex items-center gap-1.5">
+                                <span className="font-mono font-bold text-sm text-foreground flex items-center gap-1.5 flex-wrap">
                                   <span className="px-1.5 py-0.5 rounded text-[11px] bg-indigo-600 text-white font-mono uppercase">
                                     {mb.mode}
                                   </span>
                                   <span className="text-[11px] text-muted-foreground font-normal">
                                     Top-K: {mb.top_k}
+                                    {typeof mb.chunk_top_k === 'number' ? ` / C:${mb.chunk_top_k}` : ''}
                                   </span>
+                                  {mb.enable_rerank !== undefined && mb.enable_rerank !== null && (
+                                    <span
+                                      className={cn(
+                                        'px-1 py-0.2 rounded text-[10px] font-normal border',
+                                        mb.enable_rerank
+                                          ? 'bg-emerald-500/10 text-emerald-600 border-emerald-500/30'
+                                          : 'bg-amber-500/10 text-amber-600 border-amber-500/30'
+                                      )}
+                                    >
+                                      {mb.enable_rerank ? 'Rerank ON' : 'Rerank OFF'}
+                                    </span>
+                                  )}
                                 </span>
                                 <div className="text-right">
                                   <span className="text-[10px] text-muted-foreground mr-1">综合分</span>
@@ -1088,7 +1138,7 @@ export default function EvaluationTaskCenter({
                                   variant={isCurrentMode ? 'secondary' : 'outline'}
                                   onClick={(e) => {
                                     e.stopPropagation()
-                                    handleSwitchSubMode(r.task_id, mb.mode)
+                                    handleSwitchSubMode(r.task_id, vKey)
                                   }}
                                   className="h-6 px-2 text-[10px] gap-1 cursor-pointer"
                                 >
@@ -1914,7 +1964,16 @@ export default function EvaluationTaskCenter({
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-muted-foreground">检索阈值:</span>
-                <span className="font-mono text-foreground">Top-K: {rerunConfirmItem.top_k}</span>
+                <span className="font-mono text-foreground">
+                  Top-K: {rerunConfirmItem.top_k}
+                  {typeof rerunConfirmItem.chunk_top_k === 'number' ? ` / Chunk: ${rerunConfirmItem.chunk_top_k}` : ''}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-muted-foreground">Rerank 重排:</span>
+                <span className="font-mono text-foreground">
+                  {Array.isArray(rerunConfirmItem.params?.matrix_rerank) && rerunConfirmItem.params.matrix_rerank.length > 1 ? '对照实验 (开启 vs 关闭)' : rerunConfirmItem.enable_rerank === true ? '显式开启' : rerunConfirmItem.enable_rerank === false ? '显式关闭' : '跟随服务端默认'}
+                </span>
               </div>
               {rerunConfirmItem.limit_count ? (
                 <div className="flex items-center justify-between">
