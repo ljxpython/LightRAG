@@ -317,8 +317,9 @@ export default function EvaluationTaskCenter({
   }
 
   // 4. 中止任务
+  const [abortConfirmItem, setAbortConfirmItem] = useState<EvalRunItem | null>(null)
+
   const handleAbortTask = async (taskId: string) => {
-    if (!window.confirm(`确定要强制中止打擂任务 [${taskId}] 吗？`)) return
     setAbortingId(taskId)
     try {
       const res = await fetch(`/ops/evaluation/tasks/${taskId}/abort`, {
@@ -335,6 +336,7 @@ export default function EvaluationTaskCenter({
       toast.error('网络请求失败，无法中止任务')
     } finally {
       setAbortingId(null)
+      setAbortConfirmItem(null)
     }
   }
 
@@ -1472,7 +1474,7 @@ export default function EvaluationTaskCenter({
                         variant="ghost"
                         size="sm"
                         disabled={abortingId === r.task_id}
-                        onClick={() => handleAbortTask(r.task_id)}
+                        onClick={() => setAbortConfirmItem(r)}
                         className="h-7 px-2 text-xs text-rose-500 hover:text-rose-600 hover:bg-rose-500/10 gap-1"
                         tooltip="强制终止当前打擂"
                       >
@@ -2103,6 +2105,70 @@ export default function EvaluationTaskCenter({
                 <Trash2Icon className="size-3.5" />
               )}
               <span>{deletingTaskId ? '正在删除...' : '确认彻底删除'}</span>
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* 模块 6：确认中止打擂任务弹窗 (Abort Confirmation Dialog) */}
+      <Dialog open={!!abortConfirmItem} onOpenChange={(open) => !open && !abortingId && setAbortConfirmItem(null)}>
+        <DialogContent className="sm:max-w-[420px]">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-base text-rose-600 dark:text-rose-400">
+              <div className="size-7 rounded-lg bg-rose-500/10 text-rose-500 flex items-center justify-center shrink-0">
+                <StopCircleIcon className="size-4" />
+              </div>
+              <span>确认强制中止打擂任务？</span>
+            </DialogTitle>
+            <DialogDescription className="text-xs pt-1">
+              中止后将立即终止后台评测进程与剩余用例推理，已产生的部分日志仍可查看，但该场次不会生成完整评分报告。
+            </DialogDescription>
+          </DialogHeader>
+
+          {abortConfirmItem && (
+            <div className="py-2.5 px-3 rounded-lg bg-muted/40 border border-border/60 text-xs space-y-1.5 font-mono">
+              <div className="flex justify-between">
+                <span className="text-muted-foreground">任务编号:</span>
+                <span className="text-foreground font-semibold">{abortConfirmItem.task_id}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-muted-foreground">评测题库:</span>
+                <span className="text-foreground font-semibold">{abortConfirmItem.dataset_name}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-muted-foreground">打擂模式:</span>
+                <span className="text-foreground">{abortConfirmItem.modes.join(', ')}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-muted-foreground">当前进度:</span>
+                <span className="text-amber-600 dark:text-amber-400 font-semibold">{abortConfirmItem.progress}%</span>
+              </div>
+            </div>
+          )}
+
+          <DialogFooter className="flex items-center justify-end gap-2 pt-2">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={!!abortingId}
+              onClick={() => setAbortConfirmItem(null)}
+              className="text-xs h-8 px-3"
+            >
+              继续执行
+            </Button>
+            <Button
+              variant="destructive"
+              size="sm"
+              disabled={!abortConfirmItem || abortingId === abortConfirmItem.task_id}
+              onClick={() => abortConfirmItem && handleAbortTask(abortConfirmItem.task_id)}
+              className="text-xs h-8 px-3 gap-1.5 bg-rose-600 hover:bg-rose-700 text-white"
+            >
+              {abortingId ? (
+                <Loader2Icon className="size-3.5 animate-spin" />
+              ) : (
+                <StopCircleIcon className="size-3.5" />
+              )}
+              <span>{abortingId ? '正在中止...' : '确认强制中止'}</span>
             </Button>
           </DialogFooter>
         </DialogContent>

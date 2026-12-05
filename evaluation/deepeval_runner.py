@@ -89,7 +89,7 @@ class CustomDeepEvalLLM(DeepEvalBaseLLM if DEEPEVAL_AVAILABLE else object):
         self.base_url = base_url
         self.api_key = api_key
 
-        max_tokens = int(os.getenv("EVAL_JUDGE_MAX_TOKENS", "4096"))
+        max_tokens = int(os.getenv("EVAL_JUDGE_MAX_TOKENS", "8192"))
         kwargs: Dict[str, Any] = {
             "model": model_name,
             "api_key": api_key,
@@ -97,6 +97,9 @@ class CustomDeepEvalLLM(DeepEvalBaseLLM if DEEPEVAL_AVAILABLE else object):
             "request_timeout": timeout,
             "max_tokens": max_tokens,
         }
+        disable_thinking = os.getenv("EVAL_JUDGE_DISABLE_THINKING", "true").strip().lower() not in ("0", "false", "no", "off")
+        if disable_thinking:
+            kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
         if base_url:
             kwargs["base_url"] = base_url
 
