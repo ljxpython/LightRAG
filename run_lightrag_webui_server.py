@@ -81,7 +81,7 @@ workspace_mgr = TenantWorkspaceManager(storage_root=storage_root, lease_manager=
 snapshot_mgr = SnapshotManager(storage_root=storage_root)
 
 
-def resolve_project_working_dir(tenant_id: str, project_id: str) -> Path:
+def resolve_project_working_dir(tenant_id: str, project_id: str, create_if_missing: bool = False) -> Path:
     """Resolves physical storage path for a given tenant and project with self-healing."""
     # 候选租户名归一化与自愈互查 (防止 default 与 __default 租户名历史割裂)
     tenant_candidates = [tenant_id]
@@ -111,8 +111,10 @@ def resolve_project_working_dir(tenant_id: str, project_id: str) -> Path:
         p_active.symlink_to(Path("revisions") / "rev_1", target_is_directory=True)
         return p_active
 
-    # 4. Fallback to workspace_mgr initialize
-    return workspace_mgr.get_active_dir(tenant_id, project_id)
+    # 4. Only initialize on disk when explicitly requested
+    if create_if_missing:
+        return workspace_mgr.get_active_dir(tenant_id, project_id)
+    return p_active
 
 
 def _get_current_project_id(fallback: str = "11111111-1111-4111-8111-111111111111") -> str:
@@ -148,10 +150,12 @@ class DynamicTenantRagProxy:
         self._cached_revisions[default_key] = "rev_1"
         return self
 
-    async def ensure_instance(self, tenant_id: str, project_id: str) -> Any:
+    async def ensure_instance(self, tenant_id: str, project_id: str, create_if_missing: bool = False) -> Any:
         """Asynchronously warms up and returns the LightRAG instance for the tenant/project."""
         key = f"{tenant_id}:{project_id}"
-        target_dir = resolve_project_working_dir(tenant_id, project_id)
+        target_dir = resolve_project_working_dir(tenant_id, project_id, create_if_missing=create_if_missing)
+        if not target_dir.exists():
+            return self._default_rag
 
         # Resolve active version
         active_rev = "rev_1"
