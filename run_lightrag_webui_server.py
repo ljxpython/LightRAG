@@ -2470,12 +2470,24 @@ async def delete_evaluation_run(task_id: str):
 
 @ops_router.post("/evaluation/tasks/{task_id}/abort")
 async def abort_evaluation_task(task_id: str):
-    """Aborts a currently running evaluation task."""
+    """Aborts a currently running evaluation task, or reconciles stale DB-only running tasks."""
     mem_task = eval_task_mgr.get_task(task_id)
-    if not mem_task:
-        raise HTTPException(status_code=404, detail="Task not found in active memory")
-    await eval_task_mgr.abort_task(task_id)
-    return {"status": "aborted", "task_id": task_id, "message": "Evaluation task successfully aborted"}
+    if mem_task:
+        await eval_task_mgr.abort_task(task_id)
+        return {"status": "aborted", "task_id": task_id, "message": "Evaluation task successfully aborted"}
+
+    from catalog_manager import catalog_mgr
+    db_task = catalog_mgr.get_eval_run(task_id)
+    if db_task and db_task.get("status") in ("running", "pending", "queued", "aborted"):
+        if db_task.get("status") != "aborted":
+            catalog_mgr.update_eval_run(
+                task_id,
+                status="aborted",
+                progress=int(db_task.get("progress") or 0),
+            )
+        return {"status": "aborted", "task_id": task_id, "message": "Stale evaluation task marked as aborted"}
+
+    raise HTTPException(status_code=404, detail="Task not found in active memory")
 
 
 async def _run_dataset_generate_bg(task_id: str, req: DatasetGenerateRequest):

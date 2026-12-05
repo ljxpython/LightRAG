@@ -387,6 +387,16 @@ def resolve_judge_max_contexts(chunk_top_k: Optional[int] = None) -> int:
     return min(hard_cap, max(env_default, effective_ctk))
 
 
+def _strip_references_for_eval(text: str) -> str:
+    """Strip appended ### References blocks and inline [1] citation markers before DeepEval judging."""
+    if not text or not isinstance(text, str):
+        return text
+    cleaned = re.sub(r"\n+\s*#{1,6}\s*References\b[\s\S]*$", "", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?:\[\d+(?:\s*,\s*\d+)*\])+", "", cleaned)
+    cleaned = re.sub(r"[ \t]+([。，；：！？.,;:!?])", r"\1", cleaned).strip()
+    return cleaned or text
+
+
 async def evaluate_single_case_deepeval(
     idx: int,
     question: str,
@@ -420,10 +430,11 @@ async def evaluate_single_case_deepeval(
     if not safe_contexts:
         safe_contexts = ["No relevant context retrieved from knowledge base."]
 
+    eval_answer = _strip_references_for_eval(answer)
     test_case = LLMTestCase(
         input=question,
-        actual_output=answer,
-        expected_output=ground_truth or answer,
+        actual_output=eval_answer,
+        expected_output=ground_truth or eval_answer,
         retrieval_context=safe_contexts,
     )
 
