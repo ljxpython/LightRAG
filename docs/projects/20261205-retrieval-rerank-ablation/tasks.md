@@ -6,7 +6,7 @@
 |---|---|---|
 | Task 1.1: 冻结实验口径与基准子集健康检查 | [x] 已完成 | sshmy2 |
 | Task 1.2: 跑通第一版三组对照实验（`eval_rgb_zh`） | [x] 已完成 | sshmy2 |
-| Task 1.3: 修复 `eval_multihop` 卡死文档并补跑多跳对照（可选扩跑） | [ ] 待开始 | sshmy2 |
+| Task 1.3: 修复 `eval_multihop` 卡死文档并补跑多跳对照（可选扩跑） | [x] 已完成 | sshmy2 |
 | Task 2.1: 坏例归因分析与 `chunk_top_k` / F-R-P-V 调优消融 | [x] 已完成 | sshmy2 |
 | Task 2.2: 沉淀生产推荐配置与完整实验报告 | [x] 已完成 | sshmy2 |
 

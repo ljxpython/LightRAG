@@ -28,13 +28,23 @@
 | `naive` (`Top-K=40, Chunk=5`) | `1.0000` | `0.8477` | `1.0000` | `0.8650` | `56.67%` / `0.9282` | `5.74s` | `task_3f8439e9f2fc` |
 | `naive` (`Top-K=20, Chunk=8`) | `0.9667` | `0.8471` | `0.9722` | `0.9361` | `63.33%` / `0.9305` | `6.69s` | `task_574733a6e8a9` |
 
-## 生产推荐配置（基于上述实测定稿）
+### 基准 2：`eval_multihop` / `multihop_inference.json`（25 题，128/129 篇 `R` 策略重建库，`top_k=40, chunk_top_k=8`）
 
-1. **默认高精度生产推荐（综合质量最优）：`mix` + `Rerank ON` + `Top-K=40` + `Chunk Top-K=8` + 简洁 `user_prompt`**
-   - 实测表现：`Context Recall=1.0000`、`Contextual Precision=0.8496`、`Faithfulness=0.9889`、`Answer Relevancy=0.9700`、综合分 `95.21`、通过率 `76.67%`。
-   - **调参依据：** `Top-K` 不可轻易砍到 `20`（会直接导致 `mix` 的图谱实体漏召，`Recall` 跌至 `0.9333`、通过率跌至 `53.33%`）；`Chunk Top-K` 设为 `8` 是精度与延迟（`8.73s` vs `Chunk=20` 的 `15.90s`）的最佳甜点。
-2. **极速低成本备选（纯向量场景）：`naive` + `Rerank ON` + `Chunk Top-K=5~8` + 简洁 `user_prompt`**
-   - 实测表现：均耗时 `5.74s ~ 6.69s`，综合分 `92.8 ~ 93.1`。适合对延迟极其敏感、无需跨文档图谱关联的简单问答。
+| 实验组配置 | Context Recall | Contextual Precision | Faithfulness | Answer Relevancy | 通过率 / 综合分 | 均单题 RAG 耗时 | Task ID |
+|---|---|---|---|---|---|---|---|
+| **`mix` + Rerank ON** 🏆 | `0.9200` | **`0.8474`** | **`0.9410`** | **`0.9680`** | **`60.0%` / `0.9191`** | `8.89s` | `task_f9a42e6f82c9` |
+| `naive` + Rerank ON | **`0.9600`** | `0.8000` | `0.8847` | `0.9111` | `56.0%` / `0.8890` | `3.48s` | `task_f9a42e6f82c9` |
+
+*(注：`multihop_benchmark.json` 40 题中的 `comparison`/`temporal` 因 `expected_output` 为 `"Yes"/"No"` 不适配 `ContextualRecall` 字面归因，故多跳定量评估以 `multihop_inference.json` 25 题为准。)*
+
+## 生产推荐配置（基于双基准实测定稿）
+
+| 场景定位 | 推荐配置 | 中文抗噪实测 | 英文多跳实测 | 适用建议 |
+|---|---|---|---|---|
+| **默认生产推荐（综合最优）** 🏆 | `mix` + `Rerank ON` + `Top-K=40` + `Chunk=8` + 简洁 `user_prompt` + Markdown/长文入库用 **`R` 策略** | **95.21 分** (`76.7%` 通过, `8.73s`) | **91.91 分** (`60.0%` 通过, `8.89s`) | 绝大部分企业知识库与复杂问答首选 |
+| **极速/低成本备选** ⚡ | `naive` + `Rerank ON` + `Chunk=5~8` + 简洁 `user_prompt` | **92.8~93.1 分** (`5.7~6.7s`) | **88.90 分** (`3.48s`) | 对响应速度极其敏感的简单事实检索 |
+
+- **调参依据：** `Top-K` 不可轻易砍到 `20`（会直接导致 `mix` 图谱实体漏召，`Recall` 跌至 `0.9333`）；`Chunk Top-K` 设为 `8` 是精度与延迟（`8.73s` vs `Chunk=20` 的 `15.90s`）的最佳甜点。
 
 ## Phase 验证（每个 Task 完成后）
 
