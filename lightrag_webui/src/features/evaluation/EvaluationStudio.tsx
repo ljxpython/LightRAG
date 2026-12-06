@@ -1003,6 +1003,9 @@ export default function EvaluationStudio() {
               variant="outline"
               size="sm"
               onClick={() => {
+                if (matrixTaskStatus && matrixTaskStatus.status !== 'running') {
+                  setMatrixTaskStatus(null)
+                }
                 setMatrixOpen(true)
               }}
               disabled={loadingDatasets || datasets.length === 0}
@@ -2365,6 +2368,16 @@ export default function EvaluationStudio() {
                   <span>打开 MLflow 实验主页</span>
                   <ExternalLinkIcon className="size-3.5" />
                 </a>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setMatrixTaskStatus(null)}
+                  className="text-xs font-semibold gap-1.5"
+                >
+                  <SwordsIcon className="size-3.5" />
+                  <span>发起新一轮打擂</span>
+                </Button>
               </div>
             </div>
           ) : (

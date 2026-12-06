@@ -127,6 +127,37 @@ def _get_current_project_id(fallback: str = "11111111-1111-4111-8111-11111111111
     return fallback
 
 
+def _inject_env_llm_extra_body(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    raw = os.getenv("OPENAI_LLM_EXTRA_BODY") or os.getenv("LLM_EXTRA_BODY_JSON")
+    if not raw or not raw.strip():
+        return kwargs
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and parsed:
+            lmk = dict(kwargs.get("llm_model_kwargs") or {})
+            if "extra_body" not in lmk:
+                lmk["extra_body"] = parsed
+                kwargs["llm_model_kwargs"] = lmk
+            rlc = kwargs.get("role_llm_configs")
+            if isinstance(rlc, dict):
+                for _role, _cfg in rlc.items():
+                    _ck = getattr(_cfg, "kwargs", None)
+                    if isinstance(_ck, dict) and "extra_body" not in _ck:
+                        _ck["extra_body"] = parsed
+                    elif isinstance(_cfg, dict) and isinstance(_cfg.get("kwargs"), dict) and "extra_body" not in _cfg["kwargs"]:
+                        _cfg["kwargs"]["extra_body"] = parsed
+                    _orig_fn = getattr(_cfg, "func", None)
+                    if callable(_orig_fn) and not getattr(_orig_fn, "_extra_body_wrapped", False):
+                        async def _wrapped_role_fn(*f_args, _fn=_orig_fn, _eb=parsed, **f_kwargs):
+                            f_kwargs.setdefault("extra_body", _eb)
+                            return await _fn(*f_args, **f_kwargs)
+                        _wrapped_role_fn._extra_body_wrapped = True
+                        _cfg.func = _wrapped_role_fn
+    except Exception as exc:
+        logger.warning(f"Failed to parse OPENAI_LLM_EXTRA_BODY/LLM_EXTRA_BODY_JSON: {exc}")
+    return kwargs
+
+
 class DynamicTenantRagProxy:
     """Dynamic RAG Proxy that intercepts LightRAG calls and routes them to the tenant-specific LightRAG instance."""
 
@@ -142,6 +173,7 @@ class DynamicTenantRagProxy:
         """Factory method to replace LightRAG constructor in official server."""
         from lightrag import LightRAG as RealLightRAG
 
+        _inject_env_llm_extra_body(kwargs)
         self._base_kwargs = dict(kwargs)
         # Create default instance synchronously for boot-time checks
         self._default_rag = RealLightRAG(*args, **kwargs)
@@ -176,7 +208,7 @@ class DynamicTenantRagProxy:
 
             from lightrag import LightRAG as RealLightRAG
 
-            kwargs = dict(self._base_kwargs)
+            kwargs = _inject_env_llm_extra_body(dict(self._base_kwargs))
             kwargs["working_dir"] = str(target_dir.resolve() if target_dir.is_symlink() else target_dir)
             logger.info(f"Initializing dynamic LightRAG engine for {key} at {kwargs['working_dir']}")
             rag = RealLightRAG(**kwargs)

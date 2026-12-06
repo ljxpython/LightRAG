@@ -319,7 +319,7 @@ def create_mcp_server(
         query: str,
         top_k: int = 8,
         sources_version: int = 1,
-        mode: str = "hybrid",
+        mode: str = "mix",
         document_ids: Optional[List[str]] = None,
         history_messages: Optional[List[Dict[str, str]]] = None,
     ) -> Dict[str, Any]:
@@ -335,12 +335,14 @@ def create_mcp_server(
                 out["sources_version"] = 2
             return out
 
-        top_k = max(1, min(int(top_k), 8))
+        chunk_top_k = max(1, min(int(top_k), 8))
+        kg_top_k = max(1, int(os.getenv("MCP_KG_TOP_K", "40")))
+        enable_rerank = os.getenv("MCP_ENABLE_RERANK", "true").strip().lower() not in ("0", "false", "no", "off")
         scope = _get_current_scope()
 
-        # Sanitize query mode
+        # Sanitize query mode (default aligned to benchmark-verified "mix")
         valid_modes = {"hybrid", "local", "global", "naive", "mix"}
-        target_mode = mode if mode in valid_modes else "hybrid"
+        target_mode = mode if mode in valid_modes else "mix"
 
         # Prepare conversation history for LightRAG 1.5.8
         conv_hist = history_messages if isinstance(history_messages, list) else []
@@ -349,7 +351,9 @@ def create_mcp_server(
             async with mgr.acquire_read_lease(scope.tenant_id, scope.project_id) as rag:
                 param = QueryParam(
                     mode=target_mode,
-                    top_k=top_k,
+                    top_k=kg_top_k,
+                    chunk_top_k=chunk_top_k,
+                    enable_rerank=enable_rerank,
                     conversation_history=conv_hist,
                 )
                 res = await rag.aquery_data(query, param=param)
@@ -936,7 +940,7 @@ def create_mcp_server(
         query = body.get("query", "")
         top_k = body.get("top_k", 8)
         sources_version = body.get("sources_version", 2)
-        mode = body.get("mode", "hybrid")
+        mode = body.get("mode", "mix")
         doc_ids = body.get("document_ids")
         history = body.get("history_messages")
         res = await mcp_query_project_knowledge(
