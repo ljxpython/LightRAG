@@ -631,35 +631,24 @@ export function useQuerySession({
               thinkingStartTime.current = null
             }
 
-            // Compact references to safeguard localStorage 5MB quota while keeping evidence intact
-            if (assistantMessage.references && assistantMessage.references.length > 0) {
-              const compacted = compactReferencesForStorage(
-                assistantMessage.references,
-                query,
-                assistantMessage.displayContent || assistantMessage.content
-              )
-              assistantMessage.references = compacted
-              // Sync compacted references to active message list
-              setMessages((prev) => {
-                const newMessages = [...prev]
-                const lastIndex = newMessages.length - 1
-                if (lastIndex >= 0 && newMessages[lastIndex].id === assistantMessage.id) {
-                  newMessages[lastIndex] = {
-                    ...newMessages[lastIndex],
-                    references: compacted,
-                    displayContent: assistantMessage.displayContent,
-                    isThinking: false
+            // Keep full chunk references in active session memory; only compact the copy persisted to localStorage
+            const messageForStorage =
+              assistantMessage.references && assistantMessage.references.length > 0
+                ? {
+                    ...assistantMessage,
+                    references: compactReferencesForStorage(
+                      assistantMessage.references,
+                      query,
+                      assistantMessage.displayContent || assistantMessage.content
+                    )
                   }
-                }
-                return newMessages
-              })
-            }
+                : assistantMessage
 
             // Save history into THIS page's injected storage
             try {
               historyStore
                 .getState()
-                .setHistory([...prevMessages, userMessage, assistantMessage])
+                .setHistory([...prevMessages, userMessage, messageForStorage])
             } catch (error) {
               console.error('Error saving retrieval history:', error)
             }

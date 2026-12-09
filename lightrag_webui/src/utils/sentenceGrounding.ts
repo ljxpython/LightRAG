@@ -125,24 +125,28 @@ export function groundChunkSentences(
       return { text: sentence, index, score: 0, isCoreEvidence: false }
     }
 
-    // Calculate overlap with query keywords
-    let queryHits = 0
+    // Weight longer n-grams/terms higher and normalize by sentence length so long filler sentences do not outscore concise facts
+    let queryScore = 0
     queryKeywords.forEach((kw) => {
-      if (sentenceKeywords.has(kw) || sentence.toLowerCase().includes(kw)) {
-        queryHits += 1
+      if (sentenceKeywords.has(kw)) {
+        queryScore += Math.min(kw.length, 4)
       }
     })
 
-    // Calculate overlap with answer keywords (cross-encoder proxy)
-    let answerHits = 0
+    let answerScore = 0
     answerKeywords.forEach((kw) => {
-      if (sentenceKeywords.has(kw) || sentence.toLowerCase().includes(kw)) {
-        answerHits += 1
+      if (sentenceKeywords.has(kw)) {
+        answerScore += Math.min(kw.length, 4)
       }
     })
 
-    // Weighted fusion: answer overlap is weighted higher as it represents actual cited facts
-    const score = queryHits * 2.5 + answerHits * 1.5
+    // Require query alignment when a query is present so unrelated background sentences are not highlighted
+    if (queryKeywords.size > 0 && queryScore === 0) {
+      return { text: sentence, index, score: 0, isCoreEvidence: false }
+    }
+
+    const rawScore = queryScore * 3.0 + answerScore * 0.8
+    const score = rawScore / Math.sqrt(Math.max(trimmed.length, 20))
 
     if (score > maxScore) {
       maxScore = score
@@ -157,8 +161,8 @@ export function groundChunkSentences(
     }
   })
 
-  // Only highlight if there's meaningful evidence alignment (score threshold >= 2)
-  if (bestIdx !== -1 && maxScore >= 2) {
+  // Only highlight if there's meaningful length-normalized evidence alignment
+  if (bestIdx !== -1 && maxScore >= 0.8) {
     scoredSentences[bestIdx].isCoreEvidence = true
     return {
       sentences: scoredSentences,

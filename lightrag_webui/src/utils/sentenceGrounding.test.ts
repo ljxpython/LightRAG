@@ -68,4 +68,16 @@ get_agent 是 LangGraph 的统一入口函数，签名必须为 async def get_ag
     expect(compacted).toContain('禁止在 configurable 中直接传递 tools 参数')
     expect(compacted.startsWith('...')).toBe(true)
   })
+
+  test('groundChunkSentences prefers concise query-aligned fact over long background sentence', () => {
+    const chunk =
+      '今年1月，印控克什米尔地区一座印度教寺庙发生踩踏事故，造成12人死亡。' +
+      '莫尔维吊桥垮塌时，桥上人流量约为五六百人，其中包括妇女和儿童，而上桥需要买票，这意味着当局原本可以按照吊桥的承受能力减少售票量，从而控制人群数量。'
+    const query = '印控克什米尔地区寺庙踩踏事故死亡人数'
+    const answer = '报道还提及印度近年来发生过多起类似踩踏悲剧，印控克什米尔地区瓦希诺德维寺发生踩踏事故，造成12人死亡、14人受伤。'
+
+    const analysis = groundChunkSentences(chunk, query, answer)
+    expect(analysis.hasHighlightedSentence).toBe(true)
+    expect(analysis.coreSentence?.text).toContain('造成12人死亡')
+  })
 })
