@@ -11,11 +11,14 @@ import {
   RotateCcw,
   Sliders,
   Send,
-  Loader2
+  Loader2,
+  FileSearch
 } from 'lucide-react'
 import Button from '@/components/ui/Button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/Card'
-import { queryText, QueryRequest } from '@/api/lightrag'
+import { queryText, QueryRequest, ReferenceItem } from '@/api/lightrag'
+import EvidenceDrawer from '@/components/retrieval/EvidenceDrawer'
+import type { MessageWithError } from '@/types/retrieval'
 import { copyToClipboard } from '@/utils/clipboard'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
@@ -26,6 +29,7 @@ interface PlaygroundResult {
   latencyMs: number
   loading: boolean
   error?: string
+  references?: ReferenceItem[]
 }
 
 export default function RagPlayground() {
@@ -33,6 +37,17 @@ export default function RagPlayground() {
   const [modeA, setModeA] = useState<string>('hybrid')
   const [modeB, setModeB] = useState<string>('naive')
   const [copiedCol, setCopiedCol] = useState<'A' | 'B' | null>(null)
+  const [evidenceCol, setEvidenceCol] = useState<'A' | 'B' | null>(null)
+  const [lastQuery, setLastQuery] = useState<string>('')
+  const [showParams, setShowParams] = useState(false)
+  const [topK, setTopK] = useState<number>(40)
+  const [chunkTopK, setChunkTopK] = useState<number>(20)
+  const [maxEntityTokens, setMaxEntityTokens] = useState<number>(6000)
+  const [maxRelationTokens, setMaxRelationTokens] = useState<number>(8000)
+  const [maxTotalTokens, setMaxTotalTokens] = useState<number>(30000)
+  const [enableRerank, setEnableRerank] = useState<boolean>(true)
+  const [userPrompt, setUserPrompt] = useState<string>('')
+  const [disableUserPromptPrefix, setDisableUserPromptPrefix] = useState<boolean>(false)
 
   const [resultA, setResultA] = useState<PlaygroundResult>({
     mode: 'hybrid',
@@ -64,7 +79,17 @@ export default function RagPlayground() {
       const payload: QueryRequest = {
         query,
         mode: mode as any,
-        stream: false
+        stream: false,
+        include_references: true,
+        include_chunk_content: true,
+        top_k: topK,
+        chunk_top_k: chunkTopK,
+        max_entity_tokens: maxEntityTokens,
+        max_relation_tokens: maxRelationTokens,
+        max_total_tokens: maxTotalTokens,
+        enable_rerank: enableRerank,
+        user_prompt: userPrompt.trim() || undefined,
+        disable_user_prompt_prefix: disableUserPromptPrefix
       }
       const res = await queryText(payload)
       const duration = Math.round(performance.now() - start)
@@ -72,7 +97,8 @@ export default function RagPlayground() {
         mode,
         response: res.response || '无返回内容',
         latencyMs: duration,
-        loading: false
+        loading: false,
+        references: res.references || []
       })
     } catch (e: any) {
       const duration = Math.round(performance.now() - start)
@@ -91,9 +117,10 @@ export default function RagPlayground() {
       toast.error('请输入评测 Query')
       return
     }
+    setLastQuery(prompt)
     runSingleQuery(prompt, modeA, setResultA)
     runSingleQuery(prompt, modeB, setResultB)
-  }, [prompt, modeA, modeB])
+  }, [prompt, modeA, modeB, topK, chunkTopK, maxEntityTokens, maxRelationTokens, maxTotalTokens, enableRerank, userPrompt, disableUserPromptPrefix])
 
   const handleCopy = async (text: string, col: 'A' | 'B') => {
     const res = await copyToClipboard(text)
@@ -129,12 +156,31 @@ export default function RagPlayground() {
 
         <div className="flex items-center gap-2">
           <Button
+            variant={showParams ? 'default' : 'outline'}
+            size="sm"
+            onClick={() => setShowParams((v) => !v)}
+            className="h-7 text-xs"
+          >
+            <Sliders className="size-3 mr-1" />
+            <span>参数配置</span>
+          </Button>
+          <Button
             variant="outline"
             size="sm"
             onClick={() => {
               setResultA({ mode: modeA, response: '', latencyMs: 0, loading: false })
               setResultB({ mode: modeB, response: '', latencyMs: 0, loading: false })
               setPrompt('')
+              setLastQuery('')
+              setEvidenceCol(null)
+              setTopK(40)
+              setChunkTopK(20)
+              setMaxEntityTokens(6000)
+              setMaxRelationTokens(8000)
+              setMaxTotalTokens(30000)
+              setEnableRerank(true)
+              setUserPrompt('')
+              setDisableUserPromptPrefix(false)
             }}
             className="h-7 text-xs"
           >
@@ -143,6 +189,100 @@ export default function RagPlayground() {
           </Button>
         </div>
       </div>
+
+      {showParams && (
+        <div className="px-6 py-3 border-b border-border/60 bg-muted/10 shrink-0 space-y-2.5">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
+            <div className="space-y-1">
+              <label className="text-[11px] text-muted-foreground">KG Top K</label>
+              <input
+                type="number"
+                min={1}
+                max={200}
+                value={topK}
+                onChange={(e) => setTopK(Number(e.target.value) || 40)}
+                className="w-full h-7 px-2 rounded border border-border bg-background text-xs font-mono"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11px] text-muted-foreground">文本块 Top K</label>
+              <input
+                type="number"
+                min={1}
+                max={100}
+                value={chunkTopK}
+                onChange={(e) => setChunkTopK(Number(e.target.value) || 20)}
+                className="w-full h-7 px-2 rounded border border-border bg-background text-xs font-mono"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11px] text-muted-foreground">实体词元上限</label>
+              <input
+                type="number"
+                min={500}
+                max={64000}
+                step={500}
+                value={maxEntityTokens}
+                onChange={(e) => setMaxEntityTokens(Number(e.target.value) || 6000)}
+                className="w-full h-7 px-2 rounded border border-border bg-background text-xs font-mono"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11px] text-muted-foreground">关系词元上限</label>
+              <input
+                type="number"
+                min={500}
+                max={64000}
+                step={500}
+                value={maxRelationTokens}
+                onChange={(e) => setMaxRelationTokens(Number(e.target.value) || 8000)}
+                className="w-full h-7 px-2 rounded border border-border bg-background text-xs font-mono"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11px] text-muted-foreground">总词元上限</label>
+              <input
+                type="number"
+                min={1000}
+                max={128000}
+                step={1000}
+                value={maxTotalTokens}
+                onChange={(e) => setMaxTotalTokens(Number(e.target.value) || 30000)}
+                className="w-full h-7 px-2 rounded border border-border bg-background text-xs font-mono"
+              />
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-4 text-xs">
+            <label className="flex items-center gap-1.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={enableRerank}
+                onChange={(e) => setEnableRerank(e.target.checked)}
+                className="size-3.5 accent-primary"
+              />
+              <span>启用重排 (enable_rerank)</span>
+            </label>
+            <label className="flex items-center gap-1.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={disableUserPromptPrefix}
+                onChange={(e) => setDisableUserPromptPrefix(e.target.checked)}
+                className="size-3.5 accent-primary"
+              />
+              <span>忽略全局提示词 (disable_user_prompt_prefix)</span>
+            </label>
+            <div className="flex-1 min-w-[240px]">
+              <input
+                type="text"
+                placeholder="附加输出提示词 (user_prompt，可选)"
+                value={userPrompt}
+                onChange={(e) => setUserPrompt(e.target.value)}
+                className="w-full h-7 px-2.5 rounded border border-border bg-background text-xs"
+              />
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* 双栏对比视口 */}
       <div className="flex-1 min-h-0 flex divide-x divide-border/60 overflow-hidden">
@@ -172,6 +312,16 @@ export default function RagPlayground() {
                   <Clock className="size-3 text-muted-foreground" />
                   {resultA.latencyMs} ms
                 </span>
+              )}
+              {resultA.references && resultA.references.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setEvidenceCol('A')}
+                  className="inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/20 cursor-pointer"
+                >
+                  <FileSearch className="size-3" />
+                  <span>证据溯源 ({resultA.references.length})</span>
+                </button>
               )}
               {resultA.response && (
                 <Button
@@ -235,6 +385,16 @@ export default function RagPlayground() {
                   <Clock className="size-3 text-muted-foreground" />
                   {resultB.latencyMs} ms
                 </span>
+              )}
+              {resultB.references && resultB.references.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setEvidenceCol('B')}
+                  className="inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/20 cursor-pointer"
+                >
+                  <FileSearch className="size-3" />
+                  <span>证据溯源 ({resultB.references.length})</span>
+                </button>
               )}
               {resultB.response && (
                 <Button
@@ -307,6 +467,22 @@ export default function RagPlayground() {
           </Button>
         </div>
       </div>
+
+      {evidenceCol && (
+        <EvidenceDrawer
+          isOpen={true}
+          onClose={() => setEvidenceCol(null)}
+          userQuery={lastQuery}
+          message={{
+            id: 'playground-' + evidenceCol,
+            role: 'assistant',
+            content: (evidenceCol === 'A' ? resultA : resultB).response,
+            displayContent: (evidenceCol === 'A' ? resultA : resultB).response,
+            references: (evidenceCol === 'A' ? resultA : resultB).references || [],
+            responseTime: Number(((evidenceCol === 'A' ? resultA : resultB).latencyMs / 1000).toFixed(2))
+          } as MessageWithError}
+        />
+      )}
     </div>
   )
 }

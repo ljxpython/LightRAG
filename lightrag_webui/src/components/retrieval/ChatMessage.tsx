@@ -185,11 +185,13 @@ export const ChatMessage = ({
     ul: ({ children }: { children?: ReactNode }) => <ul className="list-disc pl-5 my-2">{children}</ul>,
     ol: ({ children }: { children?: ReactNode }) => <ol className="list-decimal pl-5 my-2">{children}</ol>,
     li: ({ children }: { children?: ReactNode }) => <li className="my-1">{children}</li>,
+    pre: ({ children }: { children?: ReactNode }) => <div className="not-prose my-3">{children}</div>,
     table: ScrollableTable
   }), [message.mermaidRendered, message.role]);
 
   const thinkingMarkdownComponents = useMemo(() => ({
     code: (props: any) => (<CodeHighlight {...props} renderAsDiagram={message.mermaidRendered ?? false} messageRole={message.role} />),
+    pre: ({ children }: { children?: ReactNode }) => <div className="not-prose my-2">{children}</div>,
     table: ScrollableTable
   }), [message.mermaidRendered, message.role]);
 
@@ -717,12 +719,17 @@ const CodeHighlight = memo(({ inline, className, children, renderAsDiagram = fal
   // The !hasRendered check prevents re-execution of render logic after success.
   }, [renderAsDiagram, hasRendered, language, children, theme]); // Add children and theme back
 
-  // For large JSON, skip syntax highlighting completely and use a simple pre tag
+  // For large JSON, skip syntax highlighting completely and render a high-contrast wrapped container
   if (isLargeJsonBlock) {
     return (
-      <pre className="whitespace-pre-wrap break-words bg-muted p-4 rounded-md overflow-x-auto text-sm font-mono">
-        {contentStr}
-      </pre>
+      <div className="not-prose my-3 overflow-hidden rounded-xl border border-border/70 bg-slate-50 dark:bg-slate-900/80 shadow-xs">
+        <div className="flex items-center justify-between border-b border-border/60 bg-muted/60 px-3.5 py-1.5 text-[11px] font-mono text-muted-foreground select-none">
+          <span>json ({contentStr.length.toLocaleString()} chars)</span>
+        </div>
+        <pre className="m-0 max-h-[420px] overflow-y-auto whitespace-pre-wrap break-words bg-transparent p-3.5 text-xs font-mono leading-relaxed text-slate-800 dark:text-slate-100">
+          {contentStr}
+        </pre>
+      </div>
     );
   }
 
@@ -771,9 +778,9 @@ const CodeHighlight = memo(({ inline, className, children, renderAsDiagram = fal
 
   // Handle non-Mermaid code blocks
   return !isInline ? (
-    <div className="my-3 overflow-hidden rounded-xl border border-border/70 bg-card/60 shadow-xs">
+    <div className="not-prose my-3 overflow-hidden rounded-xl border border-border/70 bg-slate-50 dark:bg-slate-900/80 shadow-xs">
       {language && (
-        <div className="flex items-center justify-between border-b border-border/60 bg-muted/50 px-3.5 py-1.5 text-[11px] font-mono text-muted-foreground select-none">
+        <div className="flex items-center justify-between border-b border-border/60 bg-muted/60 px-3.5 py-1.5 text-[11px] font-mono text-muted-foreground select-none">
           <span>{language}</span>
         </div>
       )}
@@ -781,7 +788,9 @@ const CodeHighlight = memo(({ inline, className, children, renderAsDiagram = fal
         style={theme === 'dark' ? oneDark : oneLight}
         PreTag="div"
         language={language}
-        customStyle={{ margin: 0, padding: '0.875rem', background: 'transparent' }}
+        wrapLongLines={true}
+        codeTagProps={{ style: { background: 'transparent', whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }}
+        customStyle={{ margin: 0, padding: '0.875rem', background: 'transparent', maxHeight: '420px', overflowY: 'auto', fontSize: '0.75rem' }}
         {...props}
       >
         {contentStr}

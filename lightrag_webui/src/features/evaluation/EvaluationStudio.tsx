@@ -287,6 +287,7 @@ export default function EvaluationStudio() {
   const [selectedModes, setSelectedModes] = useState<string[]>(['mix', 'hybrid'])
   const [topK, setTopK] = useState<number>(40)
   const [chunkTopK, setChunkTopK] = useState<number | null>(null)
+  const [maxTotalTokens, setMaxTotalTokens] = useState<number | null>(null)
   const [enableRerank, setEnableRerank] = useState<boolean | null>(null)
   const [rerankAbTest, setRerankAbTest] = useState<boolean>(false)
   const [userPrompt, setUserPrompt] = useState<string>('')
@@ -767,6 +768,7 @@ export default function EvaluationStudio() {
           matrix_mode: selectedModes,
           top_k: Number(topK),
           chunk_top_k: chunkTopK ?? undefined,
+          max_total_tokens: maxTotalTokens ?? undefined,
           enable_rerank: rerankAbTest ? undefined : (enableRerank ?? undefined),
           matrix_rerank: rerankAbTest ? [true, false] : undefined,
           user_prompt: userPrompt.trim() || undefined,
@@ -1143,6 +1145,10 @@ export default function EvaluationStudio() {
               }
               if (typeof params.chunk_top_k === 'number') {
                 setChunkTopK(params.chunk_top_k)
+              }
+              const recMaxTokens = (params as Record<string, unknown>).max_total_tokens
+              if (typeof recMaxTokens === 'number') {
+                setMaxTotalTokens(recMaxTokens)
               }
               if (typeof params.enable_rerank === 'boolean') {
                 setEnableRerank(params.enable_rerank)
@@ -2618,6 +2624,19 @@ export default function EvaluationStudio() {
                   />
                   <span>⚔️ 一键 Rerank 开关对照实验（自动并发对比 开启 vs 关闭）</span>
                 </label>
+                <div className="space-y-1">
+                  <label className="text-[10px] text-muted-foreground">总词元数上限 (max_total_tokens)</label>
+                  <input
+                    type="number"
+                    min={1000}
+                    max={128000}
+                    step={1000}
+                    placeholder="默认 (30000)"
+                    value={maxTotalTokens ?? ''}
+                    onChange={(e) => setMaxTotalTokens(e.target.value ? Number(e.target.value) : null)}
+                    className="w-full h-7 px-2 rounded border border-border bg-background text-xs font-mono"
+                  />
+                </div>
                 <div className="space-y-1">
                   <label className="text-[10px] text-muted-foreground">附加 Prompt 约束 (user_prompt)</label>
                   <textarea

@@ -13,6 +13,7 @@
 | OPT-002 | 企业级中台外挂 API（文件夹树、会话持久化、资产大盘） | `run_lightrag_webui_server.py` / `lightrag_webui/` | 中 | 待实现 (`TODO`) | 2026-12-03 |
 | OPT-003 | PostgreSQL 多工作区物理分区 / 局部索引 | `lightrag/kg/postgres_impl.py`（设计评估） | 低 | 已延后 (`Deferred`) | 2026-12-03 |
 | OPT-004 | MultiHop-RAG 全量多模式打擂与 MLflow 同步 | `evaluation/`（`sshmy2` 现场执行） | 低 | 待触发 (`Pending`) | 2026-12-03 |
+| OPT-005 | 对比试验台补全实体/关系词元上限与全局提示词控制参数 | `EvaluationStudio.tsx` / `evaluation/` / `run_lightrag_webui_server.py` | 中 | 待实现 (`TODO`) | 2026-12-09 |
 
 ---
 
@@ -68,3 +69,19 @@
 - **背景与现状**：
   - MultiHop-RAG 129 篇语料与题库已在 `sshmy2` 的 `eval_multihop` 工作区完成物理建库且就绪度 100% 绿灯。
   - 尚未在 `sshmy2` 现场执行全量 `Mix vs Naive` 多跳打擂并将完整结果同步至 MLflow 大盘（`sshmy1:9128`）做量化验收。
+---
+### [OPT-005] 对比试验台补全实体/关系词元上限与全局提示词控制参数
+- **状态**：`TODO`（待实现）
+- **背景与现状**：
+  1. 当前单轮问答工作台（`QuerySettings.tsx`）已支持完整参数调节，而对比试验台（`EvaluationStudio.tsx`）目前已接入 `matrix_mode`、`top_k`、`chunk_top_k`、`enable_rerank` / `matrix_rerank`、`user_prompt` 与 `max_total_tokens`。
+  2. 以下 3 个检索与生成控制参数目前在评测前后端链路（`MatrixRunRequest`、`evaluation/runner.py`、`evaluation/query_client.py`）尚未接入，仍沿用 LightRAG 服务端默认值：
+     - `max_entity_tokens`（实体词元数上限）
+     - `max_relation_tokens`（关系词元数上限）
+     - `disable_user_prompt_prefix`（忽略全局提示词前缀）
+- **目标能力**：
+  1. 在 `run_lightrag_webui_server.py` 的 `MatrixRunRequest`、`evaluation/runner.py`、`evaluation/deepeval_matrix_runner.py` 与 `evaluation/query_client.py` 中补充接收与透传上述 3 个参数。
+  2. 在 `EvaluationStudio.tsx` 矩阵打擂配置面板补充对应 UI 控件，支持多参数消融对比实验。
+- **相关文件**：
+  - `lightrag_webui/src/features/evaluation/EvaluationStudio.tsx`
+  - `run_lightrag_webui_server.py`（`MatrixRunRequest` / `_run_matrix_evaluation_bg`）
+  - `evaluation/runner.py`、`evaluation/deepeval_matrix_runner.py`、`evaluation/query_client.py`
