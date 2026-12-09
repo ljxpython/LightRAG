@@ -2147,15 +2147,34 @@ async def get_evaluation_run_detail(task_id: str, mode: Optional[str] = None):
                         c["trace_url"] = f"{mlflow_host}/#/experiments/{exp_id}/traces/{c['trace_id']}"
                 cases = raw_cases
 
-                # 若选中特定子模式，使用子模式得分覆盖当前展示
+                # 若选中特定子模式，使用子模式得分与耗时覆盖当前展示
+                force_recompute_timing = False
                 if target_mb:
                     base["overall_score"] = target_mb.get("overall_score", base.get("overall_score"))
                     base["pass_rate"] = target_mb.get("pass_rate", base.get("pass_rate"))
                     if isinstance(base.get("metrics_summary"), dict):
                         for mk, mv in (target_mb.get("metrics") or {}).items():
                             base["metrics_summary"][mk] = mv
-                        if target_mb.get("timing"):
-                            base["metrics_summary"]["timing"] = target_mb["timing"]
+                        mb_timing = target_mb.get("timing")
+                        if not mb_timing and any(
+                            target_mb.get(k) is not None
+                            for k in (
+                                "total_duration_seconds",
+                                "avg_case_duration_seconds",
+                                "avg_rag_duration_seconds",
+                                "avg_judge_duration_seconds",
+                            )
+                        ):
+                            mb_timing = {
+                                "total_duration_seconds": float(target_mb.get("total_duration_seconds") or 0.0),
+                                "avg_case_duration_seconds": float(target_mb.get("avg_case_duration_seconds") or 0.0),
+                                "avg_rag_duration_seconds": float(target_mb.get("avg_rag_duration_seconds") or 0.0),
+                                "avg_judge_duration_seconds": float(target_mb.get("avg_judge_duration_seconds") or 0.0),
+                            }
+                        if mb_timing:
+                            base["metrics_summary"]["timing"] = mb_timing
+                        else:
+                            force_recompute_timing = True
                 elif base.get("overall_score") is None:
                     ps = sum(1 for c in cases if c.get("all_passed"))
                     base["pass_rate"] = round(ps / tot, 4)
@@ -2173,7 +2192,8 @@ async def get_evaluation_run_detail(task_id: str, mode: Optional[str] = None):
 
                 # 阶段耗时统计
                 if isinstance(base.get("metrics_summary"), dict) and (
-                    "timing" not in base["metrics_summary"]
+                    force_recompute_timing
+                    or "timing" not in base["metrics_summary"]
                     or not base["metrics_summary"]["timing"].get("total_duration_seconds")
                 ):
                     tot_dur = round(sum(c.get("total_duration_seconds", 0.0) for c in cases), 2)
