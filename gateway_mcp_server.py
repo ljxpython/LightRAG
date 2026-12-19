@@ -30,7 +30,7 @@ import os
 from pathlib import Path
 import re
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 import uuid
 from contextvars import ContextVar
 
@@ -43,6 +43,8 @@ from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.cors import CORSMiddleware
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from pydantic import Field
 from lightrag import QueryParam
 
 # Repo root initialization
@@ -248,10 +250,18 @@ def _normalize_contract_doc_id(
     return f"kd_{digest}"
 
 
+def _allow_default_scope(explicit: Optional[bool] = None) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    raw = os.getenv("KNOWLEDGE_MCP_ALLOW_DEFAULT_SCOPE", "false").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
 def create_mcp_server(
     workspace_mgr: Optional[TenantWorkspaceManager] = None,
     token_verifier: Optional[KnowledgeTokenVerifier] = None,
     name: str = "knowledge-gateway",
+    allow_default_scope: Optional[bool] = None,
 ) -> FastMCP:
     """Creates a production FastMCP server instance for platform knowledge integration."""
     mgr = workspace_mgr or build_default_workspace_manager()
@@ -286,10 +296,10 @@ def create_mcp_server(
             try:
                 req = get_http_request()
                 if req:
-                    t_param = req.query_params.get("tenant_id")
+                    t_param = req.query_params.get("tenant_id") or "__default"
                     p_param = req.query_params.get("project_id")
                     name_param = req.query_params.get("project_name") or req.query_params.get("name")
-                    if t_param and p_param:
+                    if p_param:
                         if name_param and name_param.strip():
                             try:
                                 mgr.save_project_meta(t_param, p_param, name=name_param.strip())
@@ -308,9 +318,13 @@ def create_mcp_server(
             logger.info(f"Resolved scope from ContextVar: {sc}")
             return sc
 
-        default_sc = verifier.resolve_default_or_first_scope()
-        logger.warning(f"Fallback to default scope: {default_sc}")
-        return default_sc
+        if _allow_default_scope(allow_default_scope):
+            default_sc = verifier.resolve_default_or_first_scope()
+            logger.warning(f"Explicit dev default scope enabled: {default_sc}")
+            return default_sc
+        raise ToolError(
+            "knowledge_scope_missing: Authorization Bearer token or scope context is required"
+        )
 
     # 1. Query Tool (Enhanced with mode, document filtering, history)
     @server.tool(annotations={"readOnlyHint": True})
@@ -319,7 +333,16 @@ def create_mcp_server(
         query: str,
         top_k: int = 8,
         sources_version: int = 1,
-        mode: str = "mix",
+        mode: Annotated[
+            Literal["mix", "local", "global", "naive", "hybrid"],
+            Field(
+                description=(
+                    "Retrieval mode: mix (default, KG+vector hybrid for multi-rule reasoning), "
+                    "naive (fast vector chunk lookup for direct factual queries), "
+                    "local (entity-focused), global (theme summary), hybrid (local+global)."
+                )
+            ),
+        ] = "mix",
         document_ids: Optional[List[str]] = None,
         history_messages: Optional[List[Dict[str, str]]] = None,
     ) -> Dict[str, Any]:
@@ -328,6 +351,7 @@ def create_mcp_server(
         Conforms strictly to ai-agent-platform _Result / _ResultV2 schema while
         enabling deep multi-turn reasoning and precise document scope filtering.
         """
+        scope = _get_current_scope()
         query = (query or "").strip()
         if not query or len(query) > 2000:
             out = {"status": "no_hit", "sources": []}
@@ -335,14 +359,35 @@ def create_mcp_server(
                 out["sources_version"] = 2
             return out
 
-        chunk_top_k = max(1, min(int(top_k), 8))
+        desired_top_k = max(1, min(int(top_k), 8))
         kg_top_k = max(1, int(os.getenv("MCP_KG_TOP_K", "40")))
         enable_rerank = os.getenv("MCP_ENABLE_RERANK", "true").strip().lower() not in ("0", "false", "no", "off")
-        scope = _get_current_scope()
 
         # Sanitize query mode (default aligned to benchmark-verified "mix")
         valid_modes = {"hybrid", "local", "global", "naive", "mix"}
         target_mode = mode if mode in valid_modes else "mix"
+
+        # Normalize document_ids filter BEFORE retrieval so chunk_top_k expansion prevents premature no_hit
+        allowed_docs: Optional[set[str]] = None
+        if document_ids:
+            cleaned_ids = [str(did).strip() for did in document_ids if str(did).strip()]
+            if cleaned_ids:
+                allowed_docs = set()
+                for did in cleaned_ids:
+                    allowed_docs.add(did)
+                    mapping = ingest_service.tracker.get_doc_mapping(
+                        scope.tenant_id, scope.project_id, did
+                    )
+                    if mapping:
+                        if mapping.get("document_id"):
+                            allowed_docs.add(mapping["document_id"])
+                        if mapping.get("internal_doc_id"):
+                            allowed_docs.add(mapping["internal_doc_id"])
+
+        # Expand retrieval candidate pool when document filtering is active before applying desired_top_k cap
+        retrieval_chunk_top_k = (
+            min(64, max(desired_top_k * 6, 40)) if allowed_docs else desired_top_k
+        )
 
         # Prepare conversation history for LightRAG 1.5.8
         conv_hist = history_messages if isinstance(history_messages, list) else []
@@ -352,17 +397,21 @@ def create_mcp_server(
                 param = QueryParam(
                     mode=target_mode,
                     top_k=kg_top_k,
-                    chunk_top_k=chunk_top_k,
+                    chunk_top_k=retrieval_chunk_top_k,
                     enable_rerank=enable_rerank,
                     conversation_history=conv_hist,
                 )
                 res = await rag.aquery_data(query, param=param)
         except Exception as e:
             logger.error(f"Error querying LightRAG engine: {e}", exc_info=True)
-            out = {"status": "no_hit", "sources": []}
-            if sources_version == 2:
-                out["sources_version"] = 2
-            return out
+            raise ToolError(
+                json.dumps(
+                    {
+                        "code": "knowledge_retrieval_failed",
+                        "message": "Knowledge engine query failed",
+                    }
+                )
+            ) from e
 
         chunks = res.get("data", {}).get("chunks", [])
         synthesized_response = res.get("data", {}).get("response") or res.get("response")
@@ -370,21 +419,6 @@ def create_mcp_server(
         sources: List[Dict[str, Any]] = []
         seen = set()
         retrieval_id = uuid.uuid4().hex[:12]
-
-        # Normalize filter document_ids (expand kd_... <-> internal_doc_id)
-        allowed_docs: Optional[set[str]] = None
-        if document_ids:
-            allowed_docs = set()
-            for did in document_ids:
-                allowed_docs.add(did)
-                mapping = ingest_service.tracker.get_doc_mapping(
-                    scope.tenant_id, scope.project_id, did
-                )
-                if mapping:
-                    if mapping.get("document_id"):
-                        allowed_docs.add(mapping["document_id"])
-                    if mapping.get("internal_doc_id"):
-                        allowed_docs.add(mapping["internal_doc_id"])
 
         for idx, c in enumerate(chunks):
             content = (c.get("content") or "").strip()
@@ -430,7 +464,7 @@ def create_mcp_server(
                 )
 
             sources.append(src_item)
-            if len(sources) >= top_k:
+            if len(sources) >= desired_top_k:
                 break
 
         out: Dict[str, Any] = {
@@ -623,8 +657,8 @@ def create_mcp_server(
     @trace_mcp_tool(tool_name="mcp_query_knowledge_graph", span_type="RETRIEVER")
     async def mcp_query_knowledge_graph(
         entity_name: str,
-        depth: int = 1,
-        max_nodes: int = 30,
+        depth: Annotated[int, Field(description="Neighborhood traversal depth, clamped to 1..3")] = 1,
+        max_nodes: Annotated[int, Field(description="Maximum subgraph nodes returned, clamped to 1..50")] = 30,
     ) -> Dict[str, Any]:
         """Explores N-degree relational neighborhood around a target entity in the graph.
 
@@ -639,13 +673,15 @@ def create_mcp_server(
                 "edges": [],
             }
 
+        safe_depth = max(1, min(int(depth), 3))
+        safe_max_nodes = max(1, min(int(max_nodes), 50))
         scope = _get_current_scope()
         return graph_explorer.query_subgraph(
             tenant_id=scope.tenant_id,
             project_id=scope.project_id,
             entity_name=entity_name,
-            depth=depth,
-            max_nodes=max_nodes,
+            depth=safe_depth,
+            max_nodes=safe_max_nodes,
         )
 
     # 7. Document Safe Deletion Tool [NEW]
@@ -718,22 +754,27 @@ def create_mcp_server(
             sc = verifier.verify_token(token)
             if sc:
                 return sc
-        t_param = req.query_params.get("tenant_id")
+        t_param = req.query_params.get("tenant_id") or "__default"
         p_param = req.query_params.get("project_id")
         name_param = req.query_params.get("project_name") or req.query_params.get("name")
-        if t_param and p_param:
+        if p_param:
             if name_param and name_param.strip():
                 try:
                     mgr.save_project_meta(t_param, p_param, name=name_param.strip())
                 except Exception:
                     pass
-            return KnowledgeScope(tenant_id=t_param, project_id=p_param)
-        return verifier.resolve_default_or_first_scope()
+            return KnowledgeScope(tenant_id=t_param, project_id=p_param, project_name=name_param)
+        if _allow_default_scope(allow_default_scope):
+            return verifier.resolve_default_or_first_scope()
+        raise PermissionError("knowledge_scope_missing")
 
     # REST Endpoint 0: Cross-machine upload staging (runtime-service -> LightRAG)
     @server.custom_route("/internal/knowledge/uploads/{request_id}", methods=["PUT", "GET"])
     async def staged_upload_route(req: Request) -> JSONResponse:
-        scope = _resolve_scope_from_request(req)
+        try:
+            scope = _resolve_scope_from_request(req)
+        except PermissionError:
+            return JSONResponse({"error": "knowledge_scope_missing"}, status_code=401)
         request_id = (req.path_params.get("request_id") or "").strip()
         if not re.fullmatch(r"kr_[a-f0-9]{32}", request_id):
             return JSONResponse({"error": "invalid_request_id"}, status_code=400)
@@ -811,7 +852,10 @@ def create_mcp_server(
     # REST Endpoint 2: Documents list (platform OffsetPage compliant)
     @server.custom_route("/internal/knowledge/documents", methods=["GET"])
     async def get_documents_route(req: Request) -> JSONResponse:
-        scope = _resolve_scope_from_request(req)
+        try:
+            scope = _resolve_scope_from_request(req)
+        except PermissionError:
+            return JSONResponse({"error": "knowledge_scope_missing"}, status_code=401)
         limit = max(1, min(int(req.query_params.get("limit", 20)), 100))
         offset = max(0, int(req.query_params.get("offset", 0)))
 
@@ -880,7 +924,10 @@ def create_mcp_server(
     # REST Endpoint 3: Ingest Jobs list
     @server.custom_route("/internal/knowledge/jobs", methods=["GET"])
     async def get_jobs_route(req: Request) -> JSONResponse:
-        scope = _resolve_scope_from_request(req)
+        try:
+            scope = _resolve_scope_from_request(req)
+        except PermissionError:
+            return JSONResponse({"error": "knowledge_scope_missing"}, status_code=401)
         limit = max(1, min(int(req.query_params.get("limit", 20)), 100))
         offset = max(0, int(req.query_params.get("offset", 0)))
         items, total = ingest_service.list_jobs(scope.tenant_id, scope.project_id, limit=limit, offset=offset)
@@ -898,7 +945,10 @@ def create_mcp_server(
     # REST Endpoint 5: Project health stats & observability
     @server.custom_route("/internal/knowledge/stats", methods=["GET"])
     async def get_stats_route(req: Request) -> JSONResponse:
-        scope = _resolve_scope_from_request(req)
+        try:
+            scope = _resolve_scope_from_request(req)
+        except PermissionError:
+            return JSONResponse({"error": "knowledge_scope_missing"}, status_code=401)
         try:
             stats = ingest_service.get_project_stats(
                 tenant_id=scope.tenant_id,
@@ -911,10 +961,13 @@ def create_mcp_server(
     # REST Endpoint 6: Subgraph graph traversal
     @server.custom_route("/internal/knowledge/graph", methods=["GET"])
     async def get_graph_route(req: Request) -> JSONResponse:
-        scope = _resolve_scope_from_request(req)
+        try:
+            scope = _resolve_scope_from_request(req)
+        except PermissionError:
+            return JSONResponse({"error": "knowledge_scope_missing"}, status_code=401)
         entity_name = req.query_params.get("entity_name", "").strip()
         depth = max(1, min(int(req.query_params.get("depth", 1)), 3))
-        max_nodes = max(1, min(int(req.query_params.get("max_nodes", 30)), 100))
+        max_nodes = max(1, min(int(req.query_params.get("max_nodes", 30)), 50))
         subgraph = graph_explorer.query_subgraph(
             tenant_id=scope.tenant_id,
             project_id=scope.project_id,
@@ -943,15 +996,28 @@ def create_mcp_server(
         mode = body.get("mode", "mix")
         doc_ids = body.get("document_ids")
         history = body.get("history_messages")
-        res = await mcp_query_project_knowledge(
-            query=query,
-            top_k=top_k,
-            sources_version=sources_version,
-            mode=mode,
-            document_ids=doc_ids,
-            history_messages=history,
-        )
-        return JSONResponse(res)
+        try:
+            scope = _resolve_scope_from_request(req)
+        except PermissionError:
+            return JSONResponse({"error": "knowledge_scope_missing"}, status_code=401)
+        token_ctx = current_scope_ctx.set(scope)
+        try:
+            res = await mcp_query_project_knowledge(
+                query=query,
+                top_k=top_k,
+                sources_version=sources_version,
+                mode=mode,
+                document_ids=doc_ids,
+                history_messages=history,
+            )
+            return JSONResponse(res)
+        except ToolError as te:
+            return JSONResponse(
+                {"status": "error", "error_code": "knowledge_retrieval_failed", "message": str(te)},
+                status_code=502,
+            )
+        finally:
+            current_scope_ctx.reset(token_ctx)
 
     return server
 

@@ -19,7 +19,7 @@ def test_rest_endpoints_contract():
     assert data["max_file_bytes"] == 20 * 1024 * 1024
 
     # 2. documents
-    resp = client.get("/internal/knowledge/documents?limit=10&offset=0")
+    resp = client.get("/internal/knowledge/documents?project_id=rest-test-proj&limit=10&offset=0")
     assert resp.status_code == 200
     docs_data = resp.json()
     assert "items" in docs_data
@@ -28,7 +28,7 @@ def test_rest_endpoints_contract():
     assert isinstance(docs_data["total"], int)
 
     # 3. jobs
-    resp = client.get("/internal/knowledge/jobs?limit=10&offset=0")
+    resp = client.get("/internal/knowledge/jobs?project_id=rest-test-proj&limit=10&offset=0")
     assert resp.status_code == 200
     jobs_data = resp.json()
     assert "items" in jobs_data
@@ -37,13 +37,13 @@ def test_rest_endpoints_contract():
     assert isinstance(jobs_data["total"], int)
 
     # 4. stats
-    resp = client.get("/internal/knowledge/stats")
+    resp = client.get("/internal/knowledge/stats?project_id=rest-test-proj")
     assert resp.status_code == 200
     stats_data = resp.json()
     assert isinstance(stats_data, dict)
 
     # 5. graph
-    resp = client.get("/internal/knowledge/graph?entity_name=sample&depth=1")
+    resp = client.get("/internal/knowledge/graph?project_id=rest-test-proj&entity_name=sample&depth=1")
     assert resp.status_code == 200
     graph_data = resp.json()
     assert "nodes" in graph_data

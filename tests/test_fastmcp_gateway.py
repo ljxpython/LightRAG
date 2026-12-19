@@ -6,7 +6,8 @@ from typing import Literal
 import pytest
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from gateway_mcp_server import create_mcp_server
+from auth_middleware import KnowledgeScope
+from gateway_mcp_server import create_mcp_server, current_scope_ctx
 from workspace_manager import TenantWorkspaceManager
 
 
@@ -72,39 +73,43 @@ def test_fastmcp_gateway_contract_empty_query():
         with tempfile.TemporaryDirectory() as tmpdir:
             mgr = TenantWorkspaceManager(Path(tmpdir))
             server = create_mcp_server(workspace_mgr=mgr)
+            tok = current_scope_ctx.set(KnowledgeScope(tenant_id="__default", project_id="test-fastmcp-proj"))
+            try:
 
-            # 1. Query with blank string (sources_version=1)
-            res1 = await server.call_tool(
-                "mcp_query_project_knowledge",
-                {"query": "", "sources_version": 1},
-            )
-            data1 = extract_payload(res1)
-            validated_v1 = _ResultV1.model_validate(data1)
-            assert validated_v1.status == "no_hit"
-            assert len(validated_v1.sources) == 0
+                # 1. Query with blank string (sources_version=1)
+                res1 = await server.call_tool(
+                    "mcp_query_project_knowledge",
+                    {"query": "", "sources_version": 1},
+                )
+                data1 = extract_payload(res1)
+                validated_v1 = _ResultV1.model_validate(data1)
+                assert validated_v1.status == "no_hit"
+                assert len(validated_v1.sources) == 0
 
-            # 2. Query with sources_version=2
-            res2 = await server.call_tool(
-                "mcp_query_project_knowledge",
-                {"query": "   ", "sources_version": 2},
-            )
-            data2 = extract_payload(res2)
-            validated_v2 = _ResultV2.model_validate(data2)
-            assert validated_v2.status == "no_hit"
-            assert validated_v2.sources_version == 2
-            assert len(validated_v2.sources) == 0
+                # 2. Query with sources_version=2
+                res2 = await server.call_tool(
+                    "mcp_query_project_knowledge",
+                    {"query": "   ", "sources_version": 2},
+                )
+                data2 = extract_payload(res2)
+                validated_v2 = _ResultV2.model_validate(data2)
+                assert validated_v2.status == "no_hit"
+                assert validated_v2.sources_version == 2
+                assert len(validated_v2.sources) == 0
 
-            # 3. Document listing tools
-            docs_res = await server.call_tool("mcp_list_project_knowledge_documents", {"limit": 10})
-            docs_data = extract_payload(docs_res)
-            assert docs_data.get("status") == "ok"
-            assert isinstance(docs_data.get("documents"), list)
+                # 3. Document listing tools
+                docs_res = await server.call_tool("mcp_list_project_knowledge_documents", {"limit": 10})
+                docs_data = extract_payload(docs_res)
+                assert docs_data.get("status") == "ok"
+                assert isinstance(docs_data.get("documents"), list)
 
-            # 4. Document status tool
-            st_res = await server.call_tool("mcp_get_project_knowledge_document_status", {"document_id": "kd_test"})
-            st_data = extract_payload(st_res)
-            assert st_data.get("status") == "ok"
-            assert st_data.get("document_id") == "kd_test"
+                # 4. Document status tool
+                st_res = await server.call_tool("mcp_get_project_knowledge_document_status", {"document_id": "kd_test"})
+                st_data = extract_payload(st_res)
+                assert st_data.get("status") == "ok"
+                assert st_data.get("document_id") == "kd_test"
+            finally:
+                current_scope_ctx.reset(tok)
 
     asyncio.run(_run())
 

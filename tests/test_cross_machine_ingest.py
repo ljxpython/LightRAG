@@ -69,7 +69,7 @@ def test_cross_machine_upload_staging_and_grant_verification(tmp_path: Path, mon
 
     # 1. Invalid grant must be rejected with 403
     bad_grant_resp = client.put(
-        f"/internal/knowledge/uploads/{req_id}",
+        f"/internal/knowledge/uploads/{req_id}?tenant_id=__default&project_id=11111111-1111-4111-8111-111111111111",
         content=payload_bytes,
         headers={
             "X-Knowledge-File-Ref": json.dumps(file_ref),
@@ -80,7 +80,7 @@ def test_cross_machine_upload_staging_and_grant_verification(tmp_path: Path, mon
 
     # 2. Tampered body must be rejected with 400
     bad_body_resp = client.put(
-        f"/internal/knowledge/uploads/{req_id}",
+        f"/internal/knowledge/uploads/{req_id}?tenant_id=__default&project_id=11111111-1111-4111-8111-111111111111",
         content=b"tampered" + payload_bytes[8:],
         headers={
             "X-Knowledge-File-Ref": json.dumps(file_ref),
@@ -91,7 +91,7 @@ def test_cross_machine_upload_staging_and_grant_verification(tmp_path: Path, mon
 
     # 3. Valid PUT stages file and returns upload_id
     ok_resp = client.put(
-        f"/internal/knowledge/uploads/{req_id}",
+        f"/internal/knowledge/uploads/{req_id}?tenant_id=__default&project_id=11111111-1111-4111-8111-111111111111",
         content=payload_bytes,
         headers={
             "X-Knowledge-File-Ref": json.dumps(file_ref),
@@ -104,7 +104,7 @@ def test_cross_machine_upload_staging_and_grant_verification(tmp_path: Path, mon
 
     # 4. Retry PUT with same request_id is idempotent
     retry_resp = client.put(
-        f"/internal/knowledge/uploads/{req_id}",
+        f"/internal/knowledge/uploads/{req_id}?tenant_id=__default&project_id=11111111-1111-4111-8111-111111111111",
         content=payload_bytes,
         headers={
             "X-Knowledge-File-Ref": json.dumps(file_ref),

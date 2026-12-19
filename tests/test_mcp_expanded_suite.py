@@ -16,7 +16,7 @@ import networkx as nx
 import pytest
 
 from auth_middleware import KnowledgeTokenVerifier
-from gateway_mcp_server import create_mcp_server
+from gateway_mcp_server import create_mcp_server, current_scope_ctx
 from snapshot_manager import SnapshotManager
 from workspace_manager import TenantWorkspaceManager
 
@@ -78,13 +78,17 @@ def test_env(tmp_path: Path):
     server = create_mcp_server(
         workspace_mgr=mgr, token_verifier=verifier, name="test-expanded-gateway"
     )
-    return {
-        "storage_root": storage_root,
-        "mgr": mgr,
-        "server": server,
-        "tenant_id": tenant_id,
-        "project_id": project_id,
-    }
+    tok = current_scope_ctx.set(scope)
+    try:
+        yield {
+            "storage_root": storage_root,
+            "mgr": mgr,
+            "server": server,
+            "tenant_id": tenant_id,
+            "project_id": project_id,
+        }
+    finally:
+        current_scope_ctx.reset(tok)
 
 
 @pytest.mark.asyncio

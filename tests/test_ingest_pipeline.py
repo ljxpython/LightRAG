@@ -4,7 +4,8 @@ import tempfile
 from pathlib import Path
 import pytest
 
-from gateway_mcp_server import create_mcp_server
+from auth_middleware import KnowledgeScope
+from gateway_mcp_server import create_mcp_server, current_scope_ctx
 from ingest_service import IngestJobTracker, KnowledgeIngestService, validate_file_ref
 from workspace_manager import TenantWorkspaceManager
 
@@ -85,6 +86,7 @@ def test_mcp_gateway_ingest_tools_contract():
         with tempfile.TemporaryDirectory() as tmpdir:
             ws_mgr = TenantWorkspaceManager(Path(tmpdir))
             server = create_mcp_server(workspace_mgr=ws_mgr)
+            tok = current_scope_ctx.set(KnowledgeScope(tenant_id="__default", project_id="test-ingest-proj"))
 
             file_ref = {
                 "version": 1,
@@ -150,5 +152,6 @@ def test_mcp_gateway_ingest_tools_contract():
                 else json.loads(bad_job.content[0].text)
             )
             assert bad_payload["status"] == "failed"
+            current_scope_ctx.reset(tok)
 
     asyncio.run(_run())
