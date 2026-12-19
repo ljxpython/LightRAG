@@ -675,9 +675,19 @@ class KnowledgeIngestService:
                     if hasattr(candidate_rag.doc_status, "get_docs_by_ids"):
                         found = await candidate_rag.doc_status.get_docs_by_ids([internal_id])
                         if found and internal_id in found:
-                            st = str(found[internal_id].get("status", "")).lower()
+                            rec = found[internal_id]
+                            raw_status = (
+                                rec.get("status", "")
+                                if isinstance(rec, dict)
+                                else getattr(rec, "status", "")
+                            )
+                            st = str(raw_status).lower()
                             if st == "failed":
-                                err_msg = found[internal_id].get("error_msg") or "pipeline failed"
+                                err_msg = (
+                                    rec.get("error_msg")
+                                    if isinstance(rec, dict)
+                                    else getattr(rec, "error_msg", None)
+                                ) or "pipeline failed"
                                 raise RuntimeError(f"Document processing failed: {err_msg}")
 
                 staged_path.unlink(missing_ok=True)
