@@ -221,7 +221,7 @@ def test_rest_routes_and_workspace_meta_sync_project_name(tmp_path: Path, monkey
     import jwt
 
     secret = "test-dynamic-secret-at-least-32-bytes"
-    monkeypatch.setenv("KNOWLEDGE_JWT_SECRET", secret)
+    monkeypatch.setenv("KNOWLEDGE_AUTHORIZATION_SECRET", secret)
     mgr = TenantWorkspaceManager(tmp_path)
     verifier = KnowledgeTokenVerifier()
     server = create_mcp_server(workspace_mgr=mgr, token_verifier=verifier)
