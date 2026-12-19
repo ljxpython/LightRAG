@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { Folder, ChevronDown, Check, Loader2, Pencil, X, Plus, Trash2, AlertTriangle, Settings } from 'lucide-react'
 import { cn } from '@/lib/utils'
-import { useWorkspaceStore } from '@/stores/workspace'
+import { useWorkspaceStore, readUrlPinnedWorkspace } from '@/stores/workspace'
 import {
   Dialog,
   DialogContent,
@@ -71,17 +71,51 @@ export default function ProjectSelector() {
   const fetchWorkspaces = async () => {
     try {
       setLoading(true)
-      const res = await fetch('/ops/workspaces')
+      const pinned = readUrlPinnedWorkspace()
+      const storeState = useWorkspaceStore.getState()
+      const effectiveTenant = pinned.tenantId || storeState.currentTenantId || '__default'
+      const effectiveProject = pinned.projectId || storeState.currentProjectId
+      const headers: Record<string, string> = {}
+      if (effectiveTenant) headers['X-Tenant-Id'] = effectiveTenant
+      if (effectiveProject) headers['X-Project-Id'] = effectiveProject
+
+      const res = await fetch('/ops/workspaces', { headers })
       if (res.ok) {
         const data = await res.json()
         if (data.workspaces && Array.isArray(data.workspaces)) {
-          setWorkspaces(data.workspaces)
-          const current = data.workspaces.find((w: Workspace) => w.is_current)
-          if (current) {
+          if (pinned.projectId) {
+            const normalizedWorkspaces = data.workspaces.map((item: Workspace) => ({
+              ...item,
+              is_current:
+                item.project_id === pinned.projectId &&
+                (!pinned.tenantId || item.tenant_id === pinned.tenantId)
+            }))
+            setWorkspaces(normalizedWorkspaces)
             useWorkspaceStore.setState({
-              currentTenantId: current.tenant_id,
-              currentProjectId: current.project_id
+              currentTenantId: effectiveTenant,
+              currentProjectId: pinned.projectId
             })
+            const serverCurrent = data.workspaces.find((w: Workspace) => w.is_current)
+            if (!serverCurrent || serverCurrent.project_id !== pinned.projectId) {
+              // Best-effort cookie alignment without mutating client workspace store back to default
+              fetch('/ops/workspaces/select', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  tenant_id: effectiveTenant,
+                  project_id: pinned.projectId
+                })
+              }).catch(() => {})
+            }
+          } else {
+            setWorkspaces(data.workspaces)
+            const current = data.workspaces.find((w: Workspace) => w.is_current)
+            if (current) {
+              useWorkspaceStore.setState({
+                currentTenantId: current.tenant_id,
+                currentProjectId: current.project_id
+              })
+            }
           }
         }
       }

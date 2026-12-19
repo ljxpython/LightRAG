@@ -3205,11 +3205,16 @@ class TenantResolutionMiddleware(BaseHTTPMiddleware):
         )
         if project_name and project_name.strip():
             try:
-                workspace_mgr.save_project_meta(
-                    tenant_id=tenant_id,
-                    project_id=project_id,
-                    name=project_name.strip(),
-                )
+                clean_name = project_name.strip()
+                curr_meta = workspace_mgr.get_project_meta(tenant_id, project_id)
+                if curr_meta.get("name") != clean_name:
+                    workspace_mgr.save_project_meta(
+                        tenant_id=tenant_id,
+                        project_id=project_id,
+                        name=clean_name,
+                        code=curr_meta.get("code"),
+                        description=curr_meta.get("description", ""),
+                    )
             except Exception as e:
                 logger.warning(f"Failed to auto-heal project meta for {tenant_id}:{project_id}: {e}")
 

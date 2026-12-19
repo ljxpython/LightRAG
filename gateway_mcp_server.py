@@ -288,7 +288,13 @@ def create_mcp_server(
                         try:
                             curr_meta = mgr.get_project_meta(sc.tenant_id, sc.project_id)
                             if curr_meta.get("name") != sc.project_name.strip():
-                                mgr.save_project_meta(sc.tenant_id, sc.project_id, name=sc.project_name.strip())
+                                mgr.save_project_meta(
+                                    sc.tenant_id,
+                                    sc.project_id,
+                                    name=sc.project_name.strip(),
+                                    code=curr_meta.get("code"),
+                                    description=curr_meta.get("description", ""),
+                                )
                         except Exception:
                             pass
                     logger.info(f"Resolved scope from FastMCP headers: {sc}")
@@ -753,6 +759,19 @@ def create_mcp_server(
         if token:
             sc = verifier.verify_token(token)
             if sc:
+                if sc.project_name and sc.project_name.strip():
+                    try:
+                        curr_meta = mgr.get_project_meta(sc.tenant_id, sc.project_id)
+                        if curr_meta.get("name") != sc.project_name.strip():
+                            mgr.save_project_meta(
+                                sc.tenant_id,
+                                sc.project_id,
+                                name=sc.project_name.strip(),
+                                code=curr_meta.get("code"),
+                                description=curr_meta.get("description", ""),
+                            )
+                    except Exception:
+                        pass
                 return sc
         t_param = req.query_params.get("tenant_id") or "__default"
         p_param = req.query_params.get("project_id")
@@ -1018,6 +1037,37 @@ def create_mcp_server(
             )
         finally:
             current_scope_ctx.reset(token_ctx)
+
+    # REST Endpoint 8: Sync project workspace metadata (name/description) from platform-api
+    @server.custom_route("/internal/knowledge/workspace-meta", methods=["POST"])
+    async def upsert_workspace_meta_route(req: Request) -> JSONResponse:
+        try:
+            scope = _resolve_scope_from_request(req)
+        except PermissionError:
+            return JSONResponse({"error": "knowledge_scope_missing"}, status_code=401)
+        try:
+            body = await req.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        curr_meta = mgr.get_project_meta(scope.tenant_id, scope.project_id)
+        raw_name = body.get("name") or scope.project_name or curr_meta.get("name") or scope.project_id
+        clean_name = str(raw_name).strip() or scope.project_id
+        clean_code = body.get("code") if "code" in body else curr_meta.get("code")
+        clean_desc = (
+            str(body.get("description") or "").strip()
+            if "description" in body
+            else str(curr_meta.get("description") or "")
+        )
+        saved = mgr.save_project_meta(
+            scope.tenant_id,
+            scope.project_id,
+            name=clean_name,
+            code=clean_code,
+            description=clean_desc,
+        )
+        return JSONResponse({"status": "ok", "metadata": saved})
 
     return server
 

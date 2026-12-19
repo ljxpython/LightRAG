@@ -215,3 +215,45 @@ async def test_missing_scope_fails_closed_unless_explicitly_enabled(tmp_path: Pa
     monkeypatch.setenv("KNOWLEDGE_MCP_ALLOW_DEFAULT_SCOPE", "true")
     res_ok = await server.call_tool("mcp_list_project_knowledge_documents", {"limit": 5})
     assert _extract(res_ok)["status"] == "ok"
+
+
+def test_rest_routes_and_workspace_meta_sync_project_name(tmp_path: Path, monkeypatch):
+    import jwt
+
+    secret = "test-dynamic-secret-at-least-32-bytes"
+    monkeypatch.setenv("KNOWLEDGE_JWT_SECRET", secret)
+    mgr = TenantWorkspaceManager(tmp_path)
+    verifier = KnowledgeTokenVerifier()
+    server = create_mcp_server(workspace_mgr=mgr, token_verifier=verifier)
+    client = TestClient(server.http_app(path="/mcp"))
+
+    project_id = "9e3e695a-3d28-432d-960c-6d9d2e8fb91e"
+    token = jwt.encode(
+        {
+            "tenant_id": "__default",
+            "project_id": project_id,
+            "knowledge_base_id": "kb_" + project_id.replace("-", ""),
+            "project_name": "企业智能办公助手验收项目",
+            "iss": "platform-api",
+            "aud": "rag-service",
+        },
+        secret,
+        algorithm="HS256",
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Calling REST /documents with Bearer JWT containing project_name auto-heals meta.json
+    docs_resp = client.get("/internal/knowledge/documents", headers=headers)
+    assert docs_resp.status_code == 200
+    assert mgr.get_project_meta("__default", project_id)["name"] == "企业智能办公助手验收项目"
+
+    # Explicit POST /internal/knowledge/workspace-meta persists name & description
+    meta_resp = client.post(
+        "/internal/knowledge/workspace-meta",
+        headers=headers,
+        json={"name": "企业智能办公助手验收项目", "description": "办公助手全栈验收项目"},
+    )
+    assert meta_resp.status_code == 200
+    meta_saved = mgr.get_project_meta("__default", project_id)
+    assert meta_saved["name"] == "企业智能办公助手验收项目"
+    assert meta_saved["description"] == "办公助手全栈验收项目"
