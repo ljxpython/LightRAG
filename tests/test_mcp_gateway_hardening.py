@@ -218,6 +218,7 @@ async def test_missing_scope_fails_closed_unless_explicitly_enabled(tmp_path: Pa
 
 
 def test_rest_routes_and_workspace_meta_sync_project_name(tmp_path: Path, monkeypatch):
+    import time
     import jwt
 
     secret = "test-dynamic-secret-at-least-32-bytes"
@@ -236,6 +237,7 @@ def test_rest_routes_and_workspace_meta_sync_project_name(tmp_path: Path, monkey
             "project_name": "企业智能办公助手验收项目",
             "iss": "platform-api",
             "aud": "rag-service",
+            "exp": int(time.time()) + 3600,
         },
         secret,
         algorithm="HS256",
