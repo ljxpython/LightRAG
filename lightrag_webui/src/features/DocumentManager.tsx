@@ -56,7 +56,6 @@ import { copyToClipboard } from '@/utils/clipboard'
 
 import { RefreshCwIcon, ActivityIcon, ArrowUpIcon, ArrowDownIcon, RotateCcwIcon, CheckSquareIcon, XIcon, AlertTriangle, Info, CopyIcon, Folder, FolderPlus, Files, Scissors } from 'lucide-react'
 import PipelineStatusDialog from '@/components/documents/PipelineStatusDialog'
-import FolderTree from '@/features/documents/FolderTree'
 import DocumentInspector from '@/components/documents/DocumentInspector'
 import PipelineMonitor from '@/features/documents/PipelineMonitor'
 import { useFolderStore } from '@/stores/folderStore'
@@ -610,7 +609,6 @@ export default function DocumentManager() {
 
   const currentTab = useSettingsStore.use.currentTab()
   const showFileName = useSettingsStore.use.showFileName()
-  const setShowFileName = useSettingsStore.use.setShowFileName()
   const documentsPageSize = useSettingsStore.use.documentsPageSize()
   const setDocumentsPageSize = useSettingsStore.use.setDocumentsPageSize()
 
@@ -661,7 +659,6 @@ export default function DocumentManager() {
   // Knowledge Hub 2.0 folders and tagging
   const {
     folders,
-    activeFolderId,
     docFolderMap,
     assignDocsToFolder,
     assignDocToFolder
@@ -791,12 +788,9 @@ export default function DocumentManager() {
         ...doc,
         status: doc.status as DocStatus
       })) as DocStatusWithStatus[]
-      if (activeFolderId) {
-        return docs.filter(doc => docFolderMap[doc.id] === activeFolderId)
-      }
       return docs
     },
-    [currentPageDocs, activeFolderId, docFolderMap]
+    [currentPageDocs]
   );
 
   // Calculate current page selection state (after filteredAndSortedDocs is defined)
@@ -1791,22 +1785,6 @@ export default function DocumentManager() {
 
       {/* 3. 主体分栏区 (左侧 Folders 树，右侧 Documents 表格卡片) */}
       <div className="flex-1 flex gap-4 sm:gap-5 px-3 sm:px-6 pb-4 sm:pb-6 min-h-0">
-        {/* 左侧：Folders 目录分类树 */}
-        <div className="w-64 shrink-0 h-full hidden md:block">
-          <div className="h-full bg-card rounded-2xl border border-border/70 shadow-2xs overflow-hidden">
-            <FolderTree
-              totalCount={pagination.total_count}
-              statusCounts={{
-                completed: completedCount,
-                processing: processCount + parseCount + analyzeCount,
-                failed: failedCount
-              }}
-              selectedStatus={statusFilter}
-              onSelectStatus={(st) => handleStatusFilterChange(st as StatusFilter)}
-            />
-          </div>
-        </div>
-
         {/* 右侧：企业级 Documents 资产列表卡片 */}
         <Card className="flex-1 flex flex-col min-w-0 h-full bg-card rounded-2xl border border-border/70 shadow-2xs overflow-hidden min-h-0 mb-2">
           {/* 表格卡片工具栏 */}
@@ -1945,18 +1923,6 @@ export default function DocumentManager() {
               ) : !isSelectionMode ? (
                 <ClearDocumentsDialog onDocumentsCleared={handleDocumentsCleared} />
               ) : null}
-
-              <Button
-                id="toggle-filename-btn"
-                variant="ghost"
-                size="sm"
-                onClick={() => setShowFileName(!showFileName)}
-                className="h-7 text-xs text-muted-foreground hidden lg:inline-flex"
-              >
-                {showFileName
-                  ? t('documentPanel.documentManager.hideButton')
-                  : t('documentPanel.documentManager.showButton')}
-              </Button>
 
               <Button
                 variant="ghost"
