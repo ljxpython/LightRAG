@@ -27,6 +27,8 @@ import DashboardOverview from '@/features/dashboard/DashboardOverview'
 import ReleaseConsole from '@/features/release/ReleaseConsole'
 import EvaluationStudio from '@/features/evaluation/EvaluationStudio'
 import AppSidebar from '@/components/layout/AppSidebar'
+import MobileNavDrawer from '@/components/layout/MobileNavDrawer'
+import useViewport from '@/hooks/useViewport'
 import type { Tab } from '@/stores/settings'
 
 import { Tabs, TabsContent } from '@/components/ui/Tabs'
@@ -175,13 +177,30 @@ function App() {
     checkVersion();
   }, []); // Empty dependency array ensures it only runs once on mount
 
+  const viewport = useViewport()
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
     try {
-      return localStorage.getItem('lightrag-sidebar-collapsed') === 'true'
+      const saved = localStorage.getItem('lightrag-sidebar-collapsed')
+      if (saved === 'true') return true
+      if (saved === 'false') return false
+      return typeof window !== 'undefined' && window.innerWidth >= 1024 && window.innerWidth < 1366
     } catch {
       return false
     }
   })
+
+  // Apply compact-desktop default collapse only if the user has not saved an explicit preference.
+  useEffect(() => {
+    try {
+      if (localStorage.getItem('lightrag-sidebar-collapsed') !== null) return
+    } catch {}
+    if (viewport.isCompactDesktop) {
+      setSidebarCollapsed(true)
+    } else if (viewport.isDesktop) {
+      setSidebarCollapsed(false)
+    }
+  }, [viewport.isCompactDesktop, viewport.isDesktop])
 
   const toggleSidebar = useCallback(() => {
     setSidebarCollapsed((prev) => {
@@ -213,7 +232,7 @@ function App() {
       <TabVisibilityProvider>
         {initializing ? (
           // Loading state while initializing with simplified header
-          <div className="flex h-screen w-screen flex-col">
+          <div className="flex h-dvh w-full flex-col">
             {/* Simplified header during initialization - matches SiteHeader structure */}
             <header className="border-border/60 bg-background/80 supports-[backdrop-filter]:bg-background/60 sticky top-0 z-50 flex h-12 w-full border-b px-4 backdrop-blur-md">
               <div className="min-w-[200px] w-auto flex items-center">
@@ -244,7 +263,7 @@ function App() {
           </div>
         ) : (
           // Enterprise App Shell: Modern Collapsible Sidebar + Workspace Area
-          <main className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
+          <main className="flex h-dvh w-full overflow-hidden bg-background text-foreground">
             <Tabs
               defaultValue={currentTab}
               value={currentTab}
@@ -262,9 +281,9 @@ function App() {
               {/* 2. Main Workspace Viewport */}
               <div className="flex flex-1 flex-col overflow-hidden min-w-0">
                 <ErrorBoundary>
-                  <SiteHeader />
+                  <SiteHeader onOpenMobileMenu={() => setMobileMenuOpen(true)} />
                 </ErrorBoundary>
-                <div className="relative flex-1 overflow-hidden bg-muted/15">
+                <div className="relative flex-1 overflow-hidden bg-muted/15 lr-content-container">
                   <TabsContent value="dashboard" className="absolute inset-0 overflow-auto">
                     <ErrorBoundary>
                       <DashboardOverview onNavigateToTab={handleTabChange} />
@@ -298,6 +317,12 @@ function App() {
                 </div>
               </div>
             </Tabs>
+            <MobileNavDrawer
+              open={mobileMenuOpen}
+              onClose={() => setMobileMenuOpen(false)}
+              currentTab={currentTab}
+              onTabChange={handleTabChange}
+            />
             <ApiKeyAlert open={apiKeyAlertOpen} onOpenChange={handleApiKeyAlertOpenChange} />
           </main>
         )}

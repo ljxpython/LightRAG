@@ -71,7 +71,7 @@ export default function ReleaseConsole() {
   }
 
   return (
-    <div className="h-full w-full overflow-y-auto p-6 space-y-6 max-w-6xl mx-auto">
+    <div className="h-full w-full overflow-y-auto p-4 sm:p-6 space-y-5 sm:space-y-6 max-w-6xl mx-auto">
       {/* 1. Header */}
       <div className="border-b border-border/60 pb-5">
         <h1 className="text-xl font-bold tracking-tight text-foreground flex items-center gap-2">

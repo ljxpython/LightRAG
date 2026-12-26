@@ -9,7 +9,7 @@ import { useSettingsStore } from '@/stores/settings'
 import { useAuthStore, useBackendState } from '@/stores/state'
 import { cn } from '@/lib/utils'
 import { useTranslation } from 'react-i18next'
-import { ZapIcon, BookOpenIcon, Search, ChevronRight } from 'lucide-react'
+import { ZapIcon, BookOpenIcon, Search, ChevronRight, Menu } from 'lucide-react'
 import GithubIcon from '@/components/icons/GithubIcon'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/Tooltip'
 import TouchDescriptionPopover from '@/components/ui/TouchDescriptionPopover'
@@ -59,7 +59,11 @@ function TabsNavigation() {
   )
 }
 
-export default function SiteHeader() {
+interface SiteHeaderProps {
+  onOpenMobileMenu?: () => void
+}
+
+export default function SiteHeader({ onOpenMobileMenu }: SiteHeaderProps) {
   const { t } = useTranslation()
   const { isGuestMode, coreVersion, apiVersion, webuiTitle, webuiDescription } = useAuthStore()
   const theme = useSettingsStore.use.theme()
@@ -86,21 +90,32 @@ export default function SiteHeader() {
     documents: '知识资产中枢',
     'knowledge-graph': '知识图谱工坊',
     retrieval: '智能问答工作台',
-    release: '版本发布总线'
+    release: '版本发布总线',
+    evaluation: '评测工坊'
   }
 
   return (
-    <header className="border-border/60 bg-background/80 supports-[backdrop-filter]:bg-background/60 sticky top-0 z-50 flex h-14 w-full border-b px-4 backdrop-blur-md">
-      <div className="min-w-[200px] w-auto flex items-center">
+    <header className="border-border/60 bg-background/80 supports-[backdrop-filter]:bg-background/60 sticky top-0 z-40 flex h-14 w-full shrink-0 items-center gap-2 border-b px-2.5 sm:px-4 backdrop-blur-md lr-safe-top">
+      <div className="min-w-0 shrink-0 flex items-center gap-1.5">
         {/* Document-relative brand link: under HashRouter the pathname always
             names this entry, so this resolves back to THIS entry — never a
             cross-entry jump, under any proxy prefix or the dev server's
             file-per-entry layout (see entryHomeHref). */}
+        {onOpenMobileMenu && (
+          <button
+            type="button"
+            onClick={onOpenMobileMenu}
+            aria-label="打开导航菜单"
+            className="lg:hidden flex size-10 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground transition-colors shrink-0 cursor-pointer"
+          >
+            <Menu className="size-5" />
+          </button>
+        )}
         <TooltipProvider>
           <Tooltip>
             <TooltipTrigger asChild>
-              <a href={entryHomeHref(window.location.pathname)} className="flex items-center gap-2 group">
-                <span className="font-semibold text-sm tracking-tight text-foreground">{SiteInfo.name}</span>
+              <a href={entryHomeHref(window.location.pathname)} className="flex items-center gap-2 group shrink-0">
+                <span className="hidden sm:inline font-semibold text-sm tracking-tight text-foreground">{SiteInfo.name}</span>
                 {webuiTitle && (
                   <>
                     <span className="mx-0.5 text-xs text-muted-foreground/50" aria-hidden="true">/</span>
@@ -122,7 +137,7 @@ export default function SiteHeader() {
         </div>
       </div>
 
-      <div className="flex h-14 flex-1 items-center justify-center max-w-md mx-auto px-4">
+      <div className="hidden md:flex h-14 flex-1 min-w-0 items-center justify-center max-w-md mx-auto px-2 lg:px-4">
         <button
           type="button"
           onClick={() => useSettingsStore.getState().setCurrentTab('retrieval')}
@@ -151,9 +166,9 @@ export default function SiteHeader() {
         )}
       </div>
 
-      <nav className="flex items-center justify-end">
+      <nav className="ml-auto md:ml-0 flex items-center justify-end shrink-0 min-w-0">
         <div className="flex items-center gap-1.5">
-          <ProjectSelector />
+          <div className="min-w-0 max-w-[190px] sm:max-w-none"><ProjectSelector /></div>
           {versionDisplay && (
             <TooltipProvider>
               <Tooltip>
@@ -168,7 +183,7 @@ export default function SiteHeader() {
               </Tooltip>
             </TooltipProvider>
           )}
-          <Button variant="ghost" size="icon" side="bottom" tooltip={t('header.projectRepository')} className="size-8">
+          <Button variant="ghost" size="icon" side="bottom" tooltip={t('header.projectRepository')} className="hidden sm:inline-flex size-8">
             <a href={SiteInfo.github} target="_blank" rel="noopener noreferrer">
               <GithubIcon className="size-4" />
             </a>

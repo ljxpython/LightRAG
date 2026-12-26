@@ -33,6 +33,7 @@ import { cn } from '@/lib/utils'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { toast } from 'sonner'
 import EvaluationTaskCenter from './EvaluationTaskCenter'
+import DesktopHintBanner from '@/components/layout/DesktopHintBanner'
 import { DiagnosisRecommendedParams } from '@/api/diagnosis'
 import Button from '@/components/ui/Button'
 
@@ -898,19 +899,20 @@ export default function EvaluationStudio() {
   }, [datasetDetail, currentProjectId, datasetProjectName])
 
   return (
-    <div className="h-full w-full flex flex-col p-4 xl:p-6 space-y-3.5 overflow-hidden bg-background">
+    <div className="h-full w-full flex flex-col p-3 sm:p-4 xl:p-6 space-y-3.5 overflow-y-auto overflow-x-hidden bg-background">
+      <DesktopHintBanner message="评测工坊含宽幅考题表与多维参数矩阵，建议使用桌面端或横屏操作以获得完整体验。" className="-mx-3 -mt-3 sm:-mx-4 sm:-mt-4 mb-1" />
       {/* 1. Header & Actions (全宽自适应，无 max-w-6xl 限制) */}
-      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 border-b border-border/60 pb-3 shrink-0">
+      <div className="flex flex-col 2xl:flex-row 2xl:items-center justify-between gap-3 border-b border-border/60 pb-3 shrink-0 min-w-0">
         <div className="flex items-center gap-3 min-w-0">
           <div className="size-9 rounded-lg bg-indigo-500/10 text-indigo-500 flex items-center justify-center shrink-0">
             <ActivityIcon className="size-5 animate-pulse" />
           </div>
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
-              <h1 className="text-base sm:text-lg font-bold tracking-tight text-foreground truncate">
+              <h1 className="text-base sm:text-lg font-bold tracking-tight text-foreground whitespace-nowrap">
                 评测工坊 (Evaluation Studio)
               </h1>
-              <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 font-mono font-medium shrink-0">
+              <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 font-mono font-medium shrink-0 whitespace-nowrap shrink-0">
                 DeepEval 驱动
               </span>
             </div>
@@ -921,9 +923,9 @@ export default function EvaluationStudio() {
         </div>
 
         {/* 顶部右侧：子视图切换 + 动作按钮 (响应式分组排版，杜绝断崖式单独折行) */}
-        <div className="flex flex-wrap sm:flex-nowrap items-center justify-between xl:justify-end gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
           {/* 切换 Tab：全景资产 vs 表格打擂 vs 打擂任务大厅 vs MLflow 嵌入大屏 */}
-          <div className="flex items-center bg-muted/60 p-0.5 rounded-lg border border-border/50 text-xs font-medium shrink-0">
+          <div className="flex items-center bg-muted/60 p-0.5 rounded-lg border border-border/50 text-xs font-medium max-w-full overflow-x-auto">
             <button
               type="button"
               onClick={() => handleSubTabChange('panorama')}
@@ -1856,7 +1858,7 @@ export default function EvaluationStudio() {
       {/* 模态框 0.5：🔍 切片证据完整透视大视窗 (Slice Focus Dialog) */}
       {/* ------------------------------------------------------------------- */}
       <Dialog open={Boolean(focusSlice)} onOpenChange={(open) => !open && setFocusSlice(null)}>
-        <DialogContent className="sm:max-w-[720px] max-h-[85vh] flex flex-col">
+        <DialogContent className="sm:max-w-[720px] max-h-[85dvh] flex flex-col">
           <DialogHeader className="shrink-0 border-b border-border/60 pb-3">
             <DialogTitle className="flex items-center justify-between pr-6">
               <span className="flex items-center gap-2">

@@ -196,10 +196,13 @@ export default function RetrievalView() {
   const [prefilledPrompt, setPrefilledPrompt] = useState<string>('')
   const [studioMode, setStudioMode] = useState<'chat' | 'playground'>('chat')
 
-  // Unified settings collapse state (defaults to expanded)
+  // Unified settings collapse state: respect explicit user preference; otherwise collapse on compact desktop (1024-1365px)
   const [isSettingsCollapsed, setIsSettingsCollapsed] = useState<boolean>(() => {
     try {
-      return localStorage.getItem('lightrag_retrieval_sidebar_collapsed') === 'true'
+      const saved = localStorage.getItem('lightrag_retrieval_sidebar_collapsed')
+      if (saved === 'true') return true
+      if (saved === 'false') return false
+      return typeof window !== 'undefined' && window.innerWidth >= 1024 && window.innerWidth < 1366
     } catch {
       return false
     }

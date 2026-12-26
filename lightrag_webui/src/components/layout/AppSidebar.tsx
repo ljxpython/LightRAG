@@ -82,7 +82,7 @@ export default function AppSidebar({
   return (
     <aside
       className={cn(
-        'relative flex flex-col border-r border-border/70 bg-card/60 backdrop-blur-md transition-all duration-300 ease-in-out select-none z-30',
+        'relative hidden lg:flex shrink-0 flex-col border-r border-border/70 bg-card/60 backdrop-blur-md transition-all duration-300 ease-in-out select-none z-30',
         collapsed ? 'w-16 xl:w-18' : 'w-60 xl:w-64'
       )}
     >
@@ -92,7 +92,7 @@ export default function AppSidebar({
       </div>
 
       {/* 2. Navigation List */}
-      <div className="flex-1 overflow-y-auto px-2.5 xl:px-3 py-3.5 space-y-1.5 xl:space-y-2">
+      <div className="flex-1 overflow-y-auto px-2.5 xl:px-3 py-3.5 pb-6 space-y-1.5 xl:space-y-2">
         <TooltipProvider delayDuration={100}>
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon

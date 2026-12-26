@@ -257,9 +257,9 @@ export default function QueryComposer({
         </div>
 
         {/* Integrated Bottom Toolbar */}
-        <div className="flex items-center justify-between border-t border-border/40 pt-2 mt-1 px-1">
+        <div className="flex items-center justify-between gap-2 border-t border-border/40 pt-2 mt-1 px-1 min-w-0">
           {/* Left: Mode Picker & Clear */}
-          <div className="flex items-center gap-1.5 sm:gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 shrink-0">
             {/* Embedded Mode Pill Dropdown */}
             <div className="relative" ref={modeMenuRef}>
               <button
@@ -269,7 +269,7 @@ export default function QueryComposer({
                 title="切换当前检索模式"
               >
                 <currentModeObj.icon className={cn('size-3.5', currentModeObj.color)} />
-                <span className="font-semibold">{currentModeObj.label}</span>
+                <span className="font-semibold whitespace-nowrap">{currentModeObj.label}</span>
                 <ChevronDownIcon className="size-3 text-muted-foreground group-hover:text-foreground transition-transform" />
               </button>
 
@@ -325,7 +325,7 @@ export default function QueryComposer({
 
           {/* Right: Keyboard Hint & Send/Stop Button */}
           <div className="flex items-center gap-3">
-            <span className="hidden sm:inline text-[11px] font-mono text-muted-foreground/60">
+            <span className="hidden xl:inline whitespace-nowrap text-[11px] font-mono text-muted-foreground/60">
               Enter 发送 · Shift+Enter 换行
             </span>
 

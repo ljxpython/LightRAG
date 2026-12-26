@@ -27,6 +27,7 @@ import { useGraphStore, RawNodeType, RawEdgeType } from '@/stores/graph'
 import { useSettingsStore } from '@/stores/settings'
 import { toast } from 'sonner'
 import DocumentInspector from '@/components/documents/DocumentInspector'
+import DesktopHintBanner from '@/components/layout/DesktopHintBanner'
 
 const GraphViewer = lazy(() => import('@/features/GraphViewer'))
 import {
@@ -52,7 +53,7 @@ export default function GraphStudio() {
   const [searchQuery, setSearchQuery] = useState('')
   const [activeCategory, setActiveCategory] = useState<string>('all')
   const [viewMode, setViewMode] = useState<'focused' | 'full'>('full')
-  const [sidebarOpen, setSidebarOpen] = useState(true)
+  const [sidebarOpen, setSidebarOpen] = useState(() => (typeof window === "undefined" ? true : window.innerWidth >= 1024))
 
   // 1. 核心数据提取与统计
   const allNodes = useMemo(() => rawGraph?.nodes || [], [rawGraph])
@@ -170,9 +171,10 @@ export default function GraphStudio() {
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-background select-none">
       {/* 1. 顶部控制条 (Top Control Toolbar) */}
-      <div className="flex items-center justify-between border-b border-border/60 bg-card/60 backdrop-blur-md px-4 py-2 shrink-0 gap-3 z-10">
+      <DesktopHintBanner message="知识图谱画布交互较多，建议使用桌面端或横屏浏览以获得完整拓扑体验。" />
+      <div className="flex flex-wrap items-center justify-between border-b border-border/60 bg-card/60 backdrop-blur-md px-3 sm:px-4 py-2 shrink-0 gap-2 sm:gap-3 z-10 min-w-0">
         {/* 左侧：标题与实体搜索 */}
-        <div className="flex items-center gap-3 min-w-0">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3 min-w-0 flex-1">
           <div className="flex items-center gap-2 shrink-0">
             <div className="size-8 rounded-xl bg-purple-500/10 text-purple-600 flex items-center justify-center border border-purple-500/20">
               <Network className="size-4" />
@@ -180,9 +182,7 @@ export default function GraphStudio() {
             <div>
               <div className="flex items-center gap-2">
                 <span className="font-bold text-sm tracking-tight text-foreground">Graph Studio 2.0</span>
-                <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full bg-purple-500/10 text-purple-600 border border-purple-500/20">
-                  N-Degree Subgraph
-                </span>
+                <span className="hidden sm:inline text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full bg-purple-500/10 text-purple-600 border border-purple-500/20 whitespace-nowrap">N-Degree Subgraph</span>
               </div>
             </div>
           </div>
@@ -190,7 +190,7 @@ export default function GraphStudio() {
           <div className="h-4 w-px bg-border/60 mx-1 hidden sm:block" />
 
           {/* 实体搜索与自动补全 */}
-          <div className="relative w-64 md:w-80">
+          <div className="relative w-full sm:w-auto sm:flex-1 sm:min-w-[160px] sm:max-w-80 order-last sm:order-none">
             <div className="relative flex items-center">
               <Search className="size-3.5 text-muted-foreground absolute left-3 pointer-events-none" />
               <input
@@ -291,7 +291,7 @@ export default function GraphStudio() {
       <div className="flex flex-1 min-h-0 w-full overflow-hidden relative">
         {/* 左侧：实体分类与高频实体导航栏 */}
         {sidebarOpen && (
-          <div className="w-64 border-r border-border/60 bg-card/40 flex flex-col shrink-0 h-full overflow-hidden animate-in slide-in-from-left duration-200">
+          <div className="absolute inset-y-0 left-0 z-30 lg:static w-64 max-w-[82vw] border-r border-border/60 bg-card lg:bg-card/40 shadow-xl lg:shadow-none flex flex-col shrink-0 h-full overflow-hidden animate-in slide-in-from-left duration-200">
             {/* 分类标签过滤 */}
             <div className="p-3 border-b border-border/50">
               <div className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider mb-2">
@@ -421,7 +421,7 @@ export default function GraphStudio() {
 
         {/* 右侧：实体与关联切片反向追踪抽屉 */}
         {selectedNodeData && (
-          <div className="w-80 border-l border-border/60 bg-card/95 backdrop-blur-md flex flex-col shrink-0 h-full overflow-hidden shadow-lg z-20 animate-in slide-in-from-right duration-200">
+          <div className="absolute inset-y-0 right-0 z-30 lg:static w-80 max-w-[88vw] border-l border-border/60 bg-card lg:bg-card/95 backdrop-blur-md flex flex-col shrink-0 h-full overflow-hidden shadow-lg animate-in slide-in-from-right duration-200">
             {/* 抽屉头部 */}
             <div className="p-4 border-b border-border/50 flex items-start justify-between gap-2">
               <div className="space-y-1 min-w-0">

@@ -1507,9 +1507,9 @@ export default function EvaluationTaskCenter({
       {/* 模块 2：🏆 历史打擂成果表与指标总览 */}
       <div className="space-y-3.5">
         {/* 多维控制工具栏：标题、项目选择、题库过滤、搜索、双视图切换 */}
-        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 bg-card/60 p-3 sm:p-3.5 rounded-xl border border-border/70 shadow-2xs">
+        <div className="flex flex-col 2xl:flex-row 2xl:items-center 2xl:justify-between gap-3 bg-card/60 p-3 sm:p-3.5 rounded-xl border border-border/70 shadow-2xs min-w-0">
           {/* 左侧：标题与成果数量指示 */}
-          <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex items-center gap-2 flex-wrap 2xl:shrink-0">
             <div className="size-7 rounded-lg bg-indigo-500/10 text-indigo-500 flex items-center justify-center shrink-0">
               <TrophyIcon className="size-4" />
             </div>
@@ -1522,7 +1522,7 @@ export default function EvaluationTaskCenter({
           </div>
 
           {/* 右侧：多维过滤器与视图切换控制器 */}
-          <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
+          <div className="flex items-center gap-2 flex-wrap 2xl:justify-end min-w-0">
             {/* 1. 知识库项目范围筛选 */}
             <div className="flex items-center gap-1.5 text-xs text-muted-foreground bg-muted/60 px-2 py-1 rounded-lg border border-border/60">
               <FolderGit2Icon className="size-3.5 text-indigo-500 shrink-0" />
@@ -1886,7 +1886,7 @@ export default function EvaluationTaskCenter({
 
       {/* 模块 3：终端实时推流日志弹窗 (Terminal Log Modal) */}
       <Dialog open={!!activeLogTaskId} onOpenChange={(open) => !open && handleCloseLogs()}>
-        <DialogContent className="sm:max-w-[700px] max-h-[85vh] flex flex-col">
+        <DialogContent className="sm:max-w-[700px] max-h-[85dvh] flex flex-col">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 font-mono text-sm">
               <TerminalIcon className="size-4 text-indigo-500" />
@@ -2176,7 +2176,7 @@ export default function EvaluationTaskCenter({
 
       {/* 底部悬浮对比操作栏 */}
       {compareTargets.length >= 1 && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-40 bg-slate-900/95 dark:bg-slate-950/95 text-white backdrop-blur-md px-5 py-3 rounded-2xl shadow-2xl border border-slate-700/60 flex items-center gap-4 animate-in slide-in-from-bottom-4 duration-200">
+        <div className="fixed bottom-4 sm:bottom-6 left-1/2 -translate-x-1/2 z-40 max-w-[calc(100vw-1.5rem)] flex-wrap lr-safe-bottom bg-slate-900/95 dark:bg-slate-950/95 text-white backdrop-blur-md px-5 py-3 rounded-2xl shadow-2xl border border-slate-700/60 flex items-center gap-4 animate-in slide-in-from-bottom-4 duration-200">
           <div className="flex items-center gap-2 text-xs">
             <ScaleIcon className="size-4 text-indigo-400 shrink-0" />
             <span className="font-semibold whitespace-nowrap">

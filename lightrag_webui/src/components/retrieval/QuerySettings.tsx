@@ -154,7 +154,7 @@ export default function QuerySettings({
   }
 
   return (
-    <Card className="flex shrink-0 flex-col w-[295px] h-full max-h-full border border-border/70 bg-card/80 backdrop-blur-md transition-all shadow-xs overflow-hidden">
+    <Card className="hidden md:flex shrink-0 flex-col w-[256px] xl:w-[295px] h-full max-h-full border border-border/70 bg-card/80 backdrop-blur-md transition-all shadow-xs overflow-hidden">
       <CardHeader className="px-3.5 pt-3.5 pb-2 shrink-0">
         <div className="flex items-center justify-between">
           <CardTitle className="text-sm font-semibold tracking-tight text-foreground">

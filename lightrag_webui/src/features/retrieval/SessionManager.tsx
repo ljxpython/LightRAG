@@ -133,7 +133,7 @@ export default function SessionManager({
   return (
     <div
       className={cn(
-        'flex flex-col h-full border-r border-border/60 bg-card/50 w-60 shrink-0 text-foreground transition-all select-none',
+        'hidden md:flex flex-col h-full border-r border-border/60 bg-card/50 w-52 xl:w-60 shrink-0 text-foreground transition-all select-none',
         className
       )}
     >

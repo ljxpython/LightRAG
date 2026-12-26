@@ -105,25 +105,26 @@ export default function DashboardOverview({ onNavigateToTab }: DashboardOverview
   }, [currentProjectId])
 
   return (
-    <div className="h-full w-full overflow-y-auto p-6 lg:p-8 space-y-6 text-foreground bg-slate-50/50 dark:bg-background/40">
+    <div className="h-full w-full overflow-y-auto bg-slate-50/50 dark:bg-background/40 text-foreground">
+      <div className="max-w-[1600px] mx-auto p-4 sm:p-6 lg:p-8 space-y-5 sm:space-y-6">
       {/* 1. Header Banner */}
       <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 bg-card border border-border/70 rounded-2xl p-6 shadow-xs">
         <div className="space-y-1.5">
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-xl font-bold tracking-tight text-foreground">
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-xl font-bold tracking-tight text-foreground whitespace-nowrap">
               知识资产全景大盘
             </h1>
-            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-xs font-mono font-semibold text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
+            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-xs font-mono font-semibold text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 whitespace-nowrap shrink-0">
               <span className="size-1.5 rounded-full bg-emerald-500 animate-pulse" />
               {metrics.storageVersion} (Active)
             </span>
           </div>
-          <p className="text-xs text-muted-foreground">
+          <p className="text-xs text-muted-foreground break-words">
             企业级高可用知识库运行底座 • 当前工作区：
             <code className="text-foreground font-mono font-medium ml-1">
               {currentProjectId}
             </code>
-            <span className="mx-2 text-border">•</span>
+            <span className="hidden sm:inline mx-2 text-border">•</span><span className="block sm:inline" />
             租户：<span className="font-mono text-foreground">{currentTenantId}</span>
           </p>
         </div>
@@ -440,6 +441,7 @@ export default function DashboardOverview({ onNavigateToTab }: DashboardOverview
             </div>
           </div>
         </div>
+      </div>
       </div>
     </div>
   )

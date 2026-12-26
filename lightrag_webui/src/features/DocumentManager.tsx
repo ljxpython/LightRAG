@@ -1697,7 +1697,7 @@ export default function DocumentManager() {
   return (
     <div className="flex flex-col h-full min-h-0 w-full overflow-y-auto bg-slate-50/50 dark:bg-background">
       {/* 1. Style B 顶部 4 大指标卡片 (横跨页面全宽) */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 px-6 pt-5 pb-1 shrink-0">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4 px-3 sm:px-6 pt-4 sm:pt-5 pb-1 shrink-0">
         <div className="p-4 rounded-2xl bg-card border border-border/70 shadow-2xs flex items-center justify-between">
           <div className="space-y-1">
             <span className="text-xs text-muted-foreground font-medium">Documents</span>
@@ -1760,14 +1760,14 @@ export default function DocumentManager() {
       </div>
 
       {/* 2. Style B Knowledge Hub 标题行与全局操作 (横跨全宽) */}
-      <div className="flex items-center justify-between px-6 py-3 shrink-0">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-3 sm:px-6 py-3 sm:py-4 shrink-0">
         <div className="space-y-0.5">
           <h1 className="text-xl font-bold tracking-tight text-foreground">Knowledge Hub</h1>
           <p className="text-xs text-muted-foreground">
             Organize, manage and explore your enterprise knowledge base.
           </p>
         </div>
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           <PipelineMonitor
             compact={true}
             onRefreshDocs={() => refreshDocumentsThrottled({ auto: false })}
@@ -1790,7 +1790,7 @@ export default function DocumentManager() {
       </div>
 
       {/* 3. 主体分栏区 (左侧 Folders 树，右侧 Documents 表格卡片) */}
-      <div className="flex-1 flex gap-5 px-6 pb-6 min-h-0">
+      <div className="flex-1 flex gap-4 sm:gap-5 px-3 sm:px-6 pb-4 sm:pb-6 min-h-0">
         {/* 左侧：Folders 目录分类树 */}
         <div className="w-64 shrink-0 h-full hidden md:block">
           <div className="h-full bg-card rounded-2xl border border-border/70 shadow-2xs overflow-hidden">
@@ -1810,7 +1810,7 @@ export default function DocumentManager() {
         {/* 右侧：企业级 Documents 资产列表卡片 */}
         <Card className="flex-1 flex flex-col min-w-0 h-full bg-card rounded-2xl border border-border/70 shadow-2xs overflow-hidden min-h-0 mb-2">
           {/* 表格卡片工具栏 */}
-          <div className="px-5 py-3 border-b border-border/50 flex flex-wrap items-center justify-between gap-3 shrink-0 bg-muted/15">
+          <div className="px-3 sm:px-5 py-3 border-b border-border/50 flex flex-wrap items-center justify-between gap-2.5 shrink-0 bg-muted/15">
             <div className="flex items-center gap-3">
               <div className="flex items-center gap-2">
                 <span className="font-bold text-sm text-foreground">Documents</span>
@@ -2008,7 +2008,7 @@ export default function DocumentManager() {
             {hasLoadedDocuments && pagination.total_count > 0 && (
               <div className="absolute inset-0 overflow-auto">
                 <TooltipProvider>
-                  <Table className="w-full">
+                  <Table className="w-full min-w-[760px]">
                     <TableHeader className="sticky top-0 bg-card/95 backdrop-blur-xs z-10 border-b border-border/50">
                       <TableRow className="hover:bg-transparent">
                         <TableHead className="w-12 text-center py-2.5">
@@ -2144,7 +2144,7 @@ export default function DocumentManager() {
                             </TableCell>
 
                             {/* 4. Size & Chunks */}
-                            <TableCell className="py-3 w-24 text-xs text-muted-foreground">
+                            <TableCell className="py-3 w-28 text-xs text-muted-foreground whitespace-nowrap">
                               <div className="font-medium text-foreground">{formatFileSize(doc.content_length)}</div>
                               <div className="text-[10px] text-muted-foreground/70">{doc.chunks_count ?? 1} chunks</div>
                               {(() => {
@@ -2192,7 +2192,7 @@ export default function DocumentManager() {
                             </TableCell>
 
                             {/* 7. Actions */}
-                            <TableCell className="py-3 w-24 text-right pr-5">
+                            <TableCell className="py-3 w-28 text-right pr-4 whitespace-nowrap">
                               <div className="flex items-center justify-end gap-1">
                                 <RechunkDocumentButton doc={doc} onSuccess={() => fetchDocuments()} />
                                 <DocumentInspector docId={doc.id} fileName={extractDocumentTitle(doc)} />
@@ -2209,7 +2209,7 @@ export default function DocumentManager() {
           </div>
 
           {/* 表格底部 Pagination 状态条 */}
-          <div className="px-5 py-2.5 border-t border-border/40 flex items-center justify-between shrink-0 bg-muted/15">
+          <div className="px-3 sm:px-5 py-2.5 border-t border-border/40 flex flex-wrap items-center justify-between gap-2 shrink-0 bg-muted/15">
             <div className="text-xs text-muted-foreground font-medium">
               Showing {(pagination.page - 1) * pagination.page_size + 1}-
               {Math.min(pagination.page * pagination.page_size, pagination.total_count)} of{' '}

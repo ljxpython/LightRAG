@@ -161,8 +161,8 @@ export default function DocumentInspector({
             className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border border-primary/25 bg-primary/5 hover:bg-primary/15 text-primary transition-all cursor-pointer shadow-2xs"
             title="查看文档沉浸式双栏切片对照"
           >
-            <BookOpen className="size-3.5" />
-            <span>检视文档</span>
+            <BookOpen className="size-3.5 shrink-0" />
+            <span className="whitespace-nowrap">检视文档</span>
           </button>
         </DialogTrigger>
       )}

@@ -332,7 +332,7 @@ export default function ProjectSelector() {
         toast.error(`删除项目失败: ${err.detail || '未知错误'}`)
         return
       }
-      toast.success(`项目 "${getProjectDisplayName(projectToDelete)}" 已安全排空并归档至回收站！`)
+      toast.success(`项目 "$<span className="truncate max-w-[125px] sm:max-w-[200px] inline-block align-bottom">{getProjectDisplayName(projectToDelete)}</span>" 已安全排空并归档至回收站！`)
       setDeleteDialogOpen(false)
       const deletedWs = projectToDelete
       setProjectToDelete(null)
